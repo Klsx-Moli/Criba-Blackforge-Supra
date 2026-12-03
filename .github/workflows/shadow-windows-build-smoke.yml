@@ -1,6 +1,9 @@
 name: Shadow Windows Build Smoke
 
 on:
+  push:
+    branches: [integration/cbs-autonomous]
+    paths-ignore: ['.caes/**']
   pull_request:
     branches:
       - main
@@ -51,31 +54,31 @@ jobs:
       - name: Make SUPRA importable in the same frozen runtime
         shell: pwsh
         run: |
-          uv pip install --python .venv/Scripts/python.exe -e ../supra
+          python scripts/install_locked_supra_for_build.py --python .venv/Scripts/python.exe --supra ../supra
           $criba = (Resolve-Path .).Path
           $supra = (Resolve-Path ../supra/src).Path
           "PYTHONPATH=$criba/src;$supra" >> $env:GITHUB_ENV
       - name: Build real onedir Windows executable
         shell: pwsh
-        run: uv run --no-sync pyinstaller CribaShadow.spec --noconfirm
+        run: uv run --no-sync pyinstaller CribaShadow.spec --noconfirm --distpath (Join-Path $env:RUNNER_TEMP 'cbs-bundle') --workpath (Join-Path $env:RUNNER_TEMP 'cbs-pyinstaller-work')
       - name: Smoke exe with ephemeral user data (NOT visual acceptance)
         shell: pwsh
         run: |
-          uv run --no-sync python scripts/verify_shadow_windows.py dist/CribaShadow/CribaShadow.exe --output shadow-smoke.json
+          uv run --no-sync python scripts/verify_shadow_windows.py (Join-Path $env:RUNNER_TEMP 'cbs-bundle/CribaShadow/CribaShadow.exe') --output shadow-smoke.json
           $result = $LASTEXITCODE
           if (Test-Path shadow-smoke.json) { Get-Content shadow-smoke.json }
           exit $result
       - name: Complete bundle-to-SUPRA-to-restart journey (real EXE, no mocks)
         shell: pwsh
         run: |
-          uv run --no-sync python scripts/verify_shadow_bundle_journey.py dist/CribaShadow/CribaShadow.exe --artifacts bundle-verification
+          uv run --no-sync python scripts/verify_shadow_bundle_journey.py (Join-Path $env:RUNNER_TEMP 'cbs-bundle/CribaShadow/CribaShadow.exe') --artifacts bundle-verification
           $result = $LASTEXITCODE
           if (Test-Path bundle-verification/bundle-e2e-result.json) {
             Get-Content bundle-verification/bundle-e2e-result.json
           }
           exit $result
       - name: Preserve rendered UI and failure evidence (not visual acceptance)
-        if: always()
+        if: ${{ always() && github.ref != 'refs/heads/integration/cbs-autonomous' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: shadow-bundle-e2e-evidence

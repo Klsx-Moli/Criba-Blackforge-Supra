@@ -1,12 +1,13 @@
 {
   "base_head": "3478370df0e9d947d1c10e61b1fa78703a5cb061",
   "fencing_epoch": 35,
-  "heartbeat_utc": "2026-12-03T11:01:55.673Z",
-  "lease_utc": "2026-12-03T11:04:55.673Z",
+  "heartbeat_utc": "2026-12-03T11:02:06.563Z",
+  "lease_utc": "2026-12-03T11:05:06.563Z",
   "mode": "caes-supervised",
   "run_id": "1a23b90a6fe4b665842da8f",
   "schema": 1,
   "state": "RUNNING",
   "proof": "atomic_tree_test",
-  "app_tree_checkpoint": "6f76e45"
+  "app_tree_checkpoint": "6f76e45",
+  "ci_tree_checkpoint": "windows_build_smoke"
 }
