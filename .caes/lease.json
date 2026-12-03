@@ -1,10 +1,10 @@
 {
-  "base_head": "9eb94c305027230bdf31175da383d036c29e85bb",
-  "fencing_epoch": 14,
-  "heartbeat_utc": "2026-12-03T02:33:39.285Z",
-  "lease_utc": "2026-12-03T02:36:39.285Z",
+  "base_head": "8d7c6cee9a65e6164dd30b4c9a3345c432269930",
+  "fencing_epoch": 15,
+  "heartbeat_utc": "2026-12-03T03:00:48.744554+00:00",
+  "lease_utc": "2026-12-03T03:03:48.744554+00:00",
   "mode": "caes-supervised",
-  "run_id": "1a239bf7d9c4152f9895709f8",
+  "run_id": "5f24b8fdfea449b5b17f29ca9d9f3173",
   "schema": 1,
-  "state": "COMPLETED"
+  "state": "RUNNING"
 }
