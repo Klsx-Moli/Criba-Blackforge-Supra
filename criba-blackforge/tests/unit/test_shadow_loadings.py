@@ -10,13 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shadow_ui"))
 import pytest
 from criba.ui.actions import Worker, _start_worker
 from loading_indicator import LoadingIndicator
-from PySide6.QtCore import QSize
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QEventLoop, QSize, QTimer
 from PySide6.QtWidgets import QApplication
 
 
 @pytest.mark.parametrize("resource", ["flujo_energia", "neon_hud"])
-def test_frames_lifecycle_and_concurrency(resource):
+@pytest.mark.parametrize("delay_ms", [None, 250], ids=["normal", "delayed-first-frame"])
+def test_frames_lifecycle_and_concurrency(resource, delay_ms):
     app = QApplication.instance() or QApplication([])
     w = LoadingIndicator(resource, QSize(210, 54))
     assert len(w.frames) == 60
@@ -26,8 +26,22 @@ def test_frames_lifecycle_and_concurrency(resource):
     w.begin("first", "Generando ideas…")
     app.processEvents()
     assert w.timer.isActive()
-    QTest.qWait(130)
-    assert w.index > 0
+    if delay_ms is not None:
+        w.timer.start(delay_ms)
+    loop = QEventLoop()
+    deadline = QTimer(loop)
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit)
+    w.timer.timeout.connect(loop.quit)
+    try:
+        # Wait for the actual frame timer, not a short fixed wall-clock sleep.
+        if w.index == 0:
+            deadline.start(2000)
+            loop.exec()
+        assert w.index > 0
+    finally:
+        deadline.stop()
+        w.timer.timeout.disconnect(loop.quit)
     w.begin("second", "Interpretando…")
     w.finish("first")
     assert w.isVisible() and w.timer.isActive()
