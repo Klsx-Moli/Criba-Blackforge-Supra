@@ -12,7 +12,7 @@ uv sync --all-extras --locked
 uv run pytest -q
 ```
 
-> Requires [uv](https://docs.astral.sh/uv/). Python 3.10+.
+> Requires [uv](https://docs.astral.sh/uv/). Python 3.11+.
 
 ## Golden rules
 
