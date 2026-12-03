@@ -1,13 +1,10 @@
 {
-  "base_head": "25c259ab6dde8f441bd6b15c343056a5d7782352",
-  "fencing_epoch": 39,
-  "heartbeat_utc": "2026-12-03T13:32:05.806Z",
-  "lease_utc": "2026-12-03T13:35:05.806Z",
+  "base_head": "2d490ad5bd49ed2ce7fb0f8d964d270e551c0c74",
+  "fencing_epoch": 40,
+  "heartbeat_utc": "2026-12-03T13:33:01.398807+00:00",
+  "lease_utc": "2026-12-03T13:36:01.398807+00:00",
   "mode": "caes-supervised",
-  "run_id": "1a23c199006c072075052c738",
+  "run_id": "e705fd19f06f41289095b835c19e60bd",
   "schema": 1,
-  "state": "COMPLETED",
-  "proof": "atomic_tree_test",
-  "app_tree_checkpoint": "6f76e45",
-  "ci_tree_checkpoint": "windows_unit_fixture_id"
+  "state": "RUNNING"
 }
