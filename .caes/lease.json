@@ -1,12 +1,12 @@
 {
   "base_head": "25c259ab6dde8f441bd6b15c343056a5d7782352",
   "fencing_epoch": 39,
-  "heartbeat_utc": "2026-12-03T13:31:55.121Z",
-  "lease_utc": "2026-12-03T13:34:55.121Z",
+  "heartbeat_utc": "2026-12-03T13:32:05.806Z",
+  "lease_utc": "2026-12-03T13:35:05.806Z",
   "mode": "caes-supervised",
   "run_id": "1a23c199006c072075052c738",
   "schema": 1,
-  "state": "RUNNING",
+  "state": "COMPLETED",
   "proof": "atomic_tree_test",
   "app_tree_checkpoint": "6f76e45",
   "ci_tree_checkpoint": "windows_unit_fixture_id"
