@@ -15,12 +15,33 @@ from PySide6.QtWidgets import (
 )
 
 from criba.evidence_modes import evidence_banner
+from criba.intelligence.invention.triz import catalog_triz_trace
 from criba.interprete.diagnostico import CRITIQUE_REJECTED
+
+
+def format_triz_catalog(entry: dict[str, Any]) -> str:
+    """Distinguish prepared input from a declared, unverified contribution."""
+    lines: list[str] = []
+    for item in catalog_triz_trace(entry):
+        position = (
+            "Preparado para interpretación"
+            if item["input_status"] == "PREPARED_FOR_INTERPRETATION"
+            else "Correspondencia con el cruce no confirmada"
+        )
+        lines.extend((
+            f'{item["operator_id"]} · {position}',
+            f'Paso del catálogo: {item["catalog_transformation"]}',
+            f'Aportación declarada: {item["reported_operation"] or "No declarada"}',
+        ))
+    if not lines:
+        return ""
+    return "\n".join(("TRIZ DE CATÁLOGO", *lines, "Aplicación no verificada."))
 
 
 def format_proposal(entry: dict[str, Any], position: int = 1, total: int = 1) -> str:
     """Show the idea and mechanism, not the internal JSON or self-assessment."""
     sections = [f"Propuesta {position} de {total}"]
+    triz = format_triz_catalog(entry)
     if entry.get("estado_interpretacion") != "PROPUESTA":
         diagnostic = entry.get("interpretacion_diagnostico")
         rejected = (
@@ -64,6 +85,8 @@ def format_proposal(entry: dict[str, Any], position: int = 1, total: int = 1) ->
                     sections.append(
                         "OBJECIONES\n" + "\n".join(f"- {item}" for item in items)
                     )
+        if triz:
+            sections.append(triz)
         return "\n\n".join(sections)
     sections.extend(
         (
@@ -72,6 +95,8 @@ def format_proposal(entry: dict[str, Any], position: int = 1, total: int = 1) ->
             evidence_banner(entry),
         )
     )
+    if triz:
+        sections.append(triz)
     protocol = entry.get("prueba_discriminante") or entry.get("prueba")
     if isinstance(protocol, dict):
         labels = (

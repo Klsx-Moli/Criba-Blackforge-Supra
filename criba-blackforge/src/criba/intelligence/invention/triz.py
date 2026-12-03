@@ -15,7 +15,9 @@ Honest scope (no unsupported claims):
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TypedDict
 
 from ..contracts import InventionCandidate
 
@@ -137,3 +139,60 @@ def generate_triz_hypotheses(
             )
         )
     return candidates
+
+
+class CatalogTrizTrace(TypedDict):
+    operator_id: str
+    catalog_transformation: str
+    input_status: str
+    reported_operation: str | None
+    validation: str
+    matrix_available: bool
+
+
+def catalog_triz_trace(entry: Mapping[str, object]) -> list[CatalogTrizTrace]:
+    """Describe catalog records and positional claims, never causal proof.
+
+    The two ordered records are the local input prepared for interpretation,
+    not a receipt for a request or proof that a model applied them.
+    """
+    raw = entry.get("cross_operational_records")
+    if not isinstance(raw, list) or len(raw) != 2 or not all(isinstance(r, dict) for r in raw):
+        return []
+    ids = [r.get("id") for r in raw]
+    matched = (
+        entry.get("method_ids") == ids
+        and all(isinstance(item, str) and item for item in ids)
+        and ids[0] != ids[1]
+    )
+    contributions = entry.get("aportacion_por_tecnica")
+    declared = (
+        contributions
+        if matched and entry.get("estado_interpretacion") == "PROPUESTA"
+        and isinstance(contributions, list) and len(contributions) == 2
+        and all(isinstance(item, str) and item.strip() for item in contributions)
+        else None
+    )
+    result: list[CatalogTrizTrace] = []
+    for index, record in enumerate(raw):
+        operator_id = record.get("id")
+        operation = record.get("operator_record")
+        if (
+            operator_id not in ("OP-TRIZ-01", "OP-TRIZ-02", "OP-TRIZ-03")
+            or record.get("source") != "triz_koestler"
+            or not isinstance(operation, dict)
+            or operation.get("operator_id") != operator_id
+        ):
+            continue
+        transformation = operation.get("transformation")
+        if not isinstance(transformation, str) or not transformation.strip():
+            continue
+        result.append({
+            "operator_id": operator_id,
+            "catalog_transformation": transformation.strip()[:600],
+            "input_status": "PREPARED_FOR_INTERPRETATION" if matched else "UNKNOWN",
+            "reported_operation": declared[index].strip()[:300] if declared else None,
+            "validation": "NOT_VERIFIED",
+            "matrix_available": CONTRADICTION_MATRIX_AVAILABLE,
+        })
+    return result

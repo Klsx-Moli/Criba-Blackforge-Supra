@@ -414,6 +414,12 @@ def preparar_dossier(
     provenance = dict(raw_provenance) if isinstance(raw_provenance, dict) else {}
     if "cross_operational_records" in entry:
         provenance["cross_operational_records"] = deepcopy(entry["cross_operational_records"])
+    from .intelligence.invention.triz import catalog_triz_trace
+
+    # Claims supplied by a model/old export are not authority for this field.
+    provenance.pop("triz_catalog_trace", None)
+    if trace := catalog_triz_trace(entry):
+        provenance["triz_catalog_trace"] = trace
     limitations: list[str] = []
     # Exact relational failures are detectable; general semantic relevance is
     # not established by a JSON schema, self-assertion, or lexical overlap.

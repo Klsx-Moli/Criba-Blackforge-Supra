@@ -1313,6 +1313,8 @@ class CandidatesWidget(QWidget):
             from criba.ui.proposal_view import format_proposal
 
             return format_proposal(entry, index, len(self.interpretation_entries))
+        from criba.ui.proposal_view import format_triz_catalog
+
         title = str(entry.get("title") or f"candidato {index}").strip()
         state = str(entry.get("estado_interpretacion") or "PENDIENTE_INTERPRETACION")
         error = str(entry.get("interpretacion_error") or "").strip()
@@ -1321,6 +1323,8 @@ class CandidatesWidget(QWidget):
             title,
             f"ESTADO\n{state}",
         ]
+        if triz := format_triz_catalog(entry):
+            sections.append(triz)
         if state == "PROPUESTA":
             sections.extend((
                 f"HIPÓTESIS\n{self._display_list(entry.get('hipotesis'))}",
