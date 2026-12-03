@@ -554,3 +554,34 @@ class TestIntegracionUI:
             assert "Generación 1" not in text
         finally:
             win.close()
+
+
+def test_offline_click_reports_refusal_and_leaves_controls_usable(qapp, monkeypatch):
+    from criba.ui import actions
+    from shadow_window import ShadowWindow
+
+    monkeypatch.setenv("CRIBA_INVENTAR_OFFLINE", "1")
+
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("offline refusal must happen before scheduling a worker")
+
+    monkeypatch.setattr(actions, "_start_worker", unexpected_worker)
+    win = ShadowWindow(database=":memory:")
+    try:
+        win.show()
+        win.problem = "Organizar libros por tema"
+        win.topcards.btn_inv.setEnabled(True)
+        qapp.processEvents()
+        assert win.topcards.interpreter_selector.currentData() is None
+
+        win.topcards.btn_inv.click()
+        qapp.processEvents()
+
+        assert not win.errorBanner.isHidden()
+        assert "no está disponible en modo offline" in win.errorBannerText.text()
+        assert win.topcards.btn_inv.isEnabled()
+        assert win.topcards.interpreter_selector.isEnabled()
+        win.errorDismissBtn.click()
+        assert win.errorBanner.isHidden()
+    finally:
+        win.close()

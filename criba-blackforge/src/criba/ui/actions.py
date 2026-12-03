@@ -451,6 +451,11 @@ def _invention_controls(win: Any) -> tuple[str, int | None]:
 
 def on_inventar(win: Any) -> None:
     win.nav["navInventar"].setChecked(False)
+    from ..invention_service import OFFLINE_INVENTION_MESSAGE, invention_offline
+
+    if invention_offline():
+        show_error(win, "Inventar", OFFLINE_INVENTION_MESSAGE)
+        return
     if not win.problem:
         show_error(win, "Inventar", "Define primero el problema base (Nueva idea).")
         return
