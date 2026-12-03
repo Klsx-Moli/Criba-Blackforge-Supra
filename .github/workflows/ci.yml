@@ -16,9 +16,13 @@ concurrency:
 
 jobs:
   criba-blackforge:
-    name: CRIBA / BLACKFORGE
+    name: CRIBA / BLACKFORGE (${{ matrix.suite }})
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, remaining]
     defaults:
       run:
         working-directory: criba-blackforge
@@ -65,7 +69,15 @@ jobs:
         run: uv sync --project ../supra --all-extras --locked
       - name: Run CRIBA / BLACKFORGE tests
         shell: pwsh
-        run: uv run --locked pytest -q
+        env:
+          CBS_TEST_SUITE: ${{ matrix.suite }}
+        run: |
+          switch ($env:CBS_TEST_SUITE) {
+            'unit' { uv run --locked pytest -q tests/unit }
+            'remaining' { uv run --locked pytest -q --ignore=tests/unit }
+            default { throw 'Unexpected CRIBA test suite' }
+          }
+          exit $LASTEXITCODE
       - name: Enforce mypy baseline
         shell: pwsh
         run: uv run --locked python scripts/check_mypy_baseline.py
