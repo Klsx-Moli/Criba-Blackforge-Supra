@@ -1246,6 +1246,9 @@ def _on_sources_updated(win: Any, report: dict[str, Any]) -> None:
     if panel is not None:
         panel.finish(report)
     _finish_sources_controls(win)
+    if status == "success" and getattr(win.errorBanner, "_operation_key", None) == "navRed":
+        win.errorBanner.hide()
+        win.errorBanner._operation_key = None
     _activity(
         win,
         "cyan",
@@ -1300,6 +1303,8 @@ def refresh_sources_freshness(win: Any) -> None:
 # ---------------------------------------------------------------------------
 def show_error(win: Any, op: str, msg: str) -> None:
     win.errorBannerText.setText(f"Fallo en {op}: {msg.splitlines()[0][:160]}")
+    # Tag the shared widget, not the caller: Shadow also exposes it via an adapter.
+    win.errorBanner._operation_key = None
     win.errorBanner.show()
 
 
@@ -1309,6 +1314,7 @@ def on_operation_error(win: Any, nav_key: str, stage_key: str | None, msg: str) 
     if stage_key:
         win.refs["stages"][stage_key].set_state("error")
     show_error(win, win.nav[nav_key].text() or nav_key, msg)
+    win.errorBanner._operation_key = nav_key
     _activity(win, "error", f"Fallo en operación: {first}")
     _restore_buttons_after_op(win)
 

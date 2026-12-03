@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -354,6 +355,26 @@ def test_shadow_click_persists_evidence_and_delivers_it_to_proposal(tmp_path, mo
             assert report["totals"][expected_key] == 1, report["totals"]
             assert report["report_persisted"] and btn.isEnabled()
         assert calls == [query] * 3
+        # Storage can fail outside the source report. A successful retry must
+        # retract that worker's banner, without hiding a newer unrelated error.
+        failing = False
+        for unrelated in (False, True):
+            with patch.object(
+                actions, "_refresh_store", side_effect=RuntimeError("storage unavailable"),
+            ):
+                btn.click()
+                wait_for_report(btn.isEnabled)
+            assert not win.errorBanner.isHidden()
+            assert "storage unavailable" in win.errorBannerText.text()
+            if unrelated:
+                actions.show_error(win, "SUPRA", "independent failure")
+            prior = win.sources_report
+            btn.click()
+            wait_for_report(lambda prior=prior: btn.isEnabled() and win.sources_report is not prior)
+            assert win.sources_report["state"] == "success"
+            assert win.errorBanner.isHidden() == (not unrelated)
+            if unrelated:
+                assert "independent failure" in win.errorBannerText.text()
     finally:
         win.close()
         app.processEvents()
