@@ -11,10 +11,12 @@ mecanismos y condiciones), cerrando el circuito con trazabilidad.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import sys
+import time
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -184,6 +186,9 @@ def _contexto(dossier: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in dossier.items() if k not in ("creado_at", "dossier_id")}
 
 
+_WINDOWS_HISTORY_LOCK_TIMEOUT_S = 30.0
+
+
 @contextmanager
 def _historial_exclusive(directory: Path) -> Iterator[None]:
     """Cross-process advisory lock for all JSONL read-modify-append writers.
@@ -196,12 +201,23 @@ def _historial_exclusive(directory: Path) -> Iterator[None]:
         if sys.platform == "win32":
             import msvcrt
 
-            stream.seek(0, os.SEEK_END)
-            if not stream.tell():
-                stream.write(b"0")
-                stream.flush()
+            # The CRT can lock byte zero even in an empty sidecar.
+            # LK_LOCK retries only ten times with one-second sleeps; under
+            # contention that can starve concurrent writers. Retry only lock
+            # violations with a monotonic, bounded deadline.
+            deadline = time.monotonic() + _WINDOWS_HISTORY_LOCK_TIMEOUT_S
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out acquiring the dossier journal lock") from exc
+                    time.sleep(min(0.025, remaining))
             try:
                 yield
             finally:
