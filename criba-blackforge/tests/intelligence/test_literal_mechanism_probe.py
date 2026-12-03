@@ -128,7 +128,11 @@ def test_f42_failed_source_never_yields_review_candidate() -> None:
     assert result.candidates == ()
 
 
-@pytest.mark.parametrize("mechanism", ["", "one two", "x " * 129, "a" * 32769])
+@pytest.mark.parametrize(
+    "mechanism",
+    ["", "one two", "x " * 129, "a" * 32769],
+    ids=["empty", "too-short", "too-many-words", "over-character-limit"],
+)
 def test_f42_trivial_or_unbounded_mechanisms_remain_indeterminate(
     mechanism: str,
 ) -> None:
