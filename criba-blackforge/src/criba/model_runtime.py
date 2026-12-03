@@ -350,8 +350,8 @@ def _assert_requested_model(profile: ModelProfile, data: Mapping[str, Any]) -> N
     )
 
 
-def ensure_profile_available(profile: ModelProfile, *, start: bool = True) -> None:
-    """Validate a profile and optionally start its local GGUF server."""
+def _validated_runtime_status(profile: ModelProfile, *, start: bool) -> dict[str, Any]:
+    """Return the same runtime snapshot used to validate the requested model."""
 
     if not profile.model.strip():
         raise ModelRuntimeError("Indica el nombre o alias del modelo.")
@@ -362,21 +362,26 @@ def ensure_profile_available(profile: ModelProfile, *, start: bool = True) -> No
         status = None
     if status is not None:
         _assert_requested_model(profile, status)
-        return
+        return status
     if profile.backend == "llama_cpp" and profile.auto_start and start:
         _start_llama_server(profile)
-        _assert_requested_model(profile, _runtime_status(profile, timeout=5.0))
-        return
+        status = _runtime_status(profile, timeout=5.0)
+        _assert_requested_model(profile, status)
+        return status
     raise ModelRuntimeError(
         f"El backend {profile.backend} no está disponible en {profile.endpoint}."
     )
 
 
+def ensure_profile_available(profile: ModelProfile, *, start: bool = True) -> None:
+    """Validate a profile and optionally start its local GGUF server."""
+    _validated_runtime_status(profile, start=start)
+
+
 def test_model_profile(profile: ModelProfile, *, start: bool = True) -> str:
     """Return a human-readable successful connection result or raise."""
 
-    ensure_profile_available(profile, start=start)
-    data = _runtime_status(profile, timeout=5.0)
+    data = _validated_runtime_status(profile, start=start)
     served = _served_model_ids(profile, data)
     backend = "Ollama" if profile.backend == "ollama" else "llama.cpp"
     return f"{backend} conectado · {profile.model} ({len(served)} disponible/s)"

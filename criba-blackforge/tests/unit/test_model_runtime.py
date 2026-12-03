@@ -353,3 +353,17 @@ def test_ollama_retries_without_think_for_non_thinking_model(monkeypatch) -> Non
     assert model_runtime._generate_once(profile, "system", "prompt") == _response()
     assert payloads[0]["think"] == "medium"
     assert "think" not in payloads[1]
+
+
+
+def test_model_profile_summary_uses_the_validated_runtime_snapshot(monkeypatch) -> None:
+    profile = ModelProfile(model="alpha-local")
+    snapshots = iter((
+        {"data": [{"id": "alpha-local"}]},
+        {"data": []},
+    ))
+    monkeypatch.setattr(model_runtime, "_runtime_status", lambda *a, **kw: next(snapshots))
+
+    result = model_runtime.test_model_profile(profile, start=False)
+
+    assert "alpha-local (1 disponible/s)" in result
