@@ -9,12 +9,12 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QHideEvent, QPixmap, QShowEvent
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 
 class LoadingIndicator(QWidget):
-    def __init__(self, resource: str, size: QSize, parent=None) -> None:
+    def __init__(self, resource: str, size: QSize, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         root = Path(__file__).parent / "assets" / "loading"
         metadata = json.loads((root / f"{resource}.json").read_text(encoding="utf-8"))
@@ -25,7 +25,9 @@ class LoadingIndicator(QWidget):
         columns = metadata["columns"]
         self.frames = [
             sheet.copy((i % columns) * width, (i // columns) * height, width, height)
-            .scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            .scaled(
+                size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
             for i in range(metadata["count"])
         ]
         self.durations = metadata["durations"]
@@ -34,7 +36,7 @@ class LoadingIndicator(QWidget):
         self.reduced_motion = False
         self.image = QLabel(self)
         self.image.setFixedSize(size)
-        self.image.setAlignment(Qt.AlignCenter)
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label = QLabel(self)
         self.label.setWordWrap(True)
         self.setStyleSheet("background: transparent;")
@@ -53,8 +55,7 @@ class LoadingIndicator(QWidget):
 
     def begin(self, token: object, text: str) -> None:
         self.operations[token] = text
-        self.label.setText(text)
-        self.setAccessibleName(text)
+        self._set_status(text)
         self.image.setPixmap(self.frames[self.index])
         self.show()
         self._schedule()
@@ -62,11 +63,17 @@ class LoadingIndicator(QWidget):
     def finish(self, token: object) -> None:
         self.operations.pop(token, None)
         if self.operations:
-            self.label.setText(next(reversed(self.operations.values())))
+            self._set_status(next(reversed(self.operations.values())))
         else:
             self.timer.stop()
             self.index = 0
             self.hide()
+            # Keep the hidden label text for the retained layout slot.
+            self.setAccessibleName("")
+
+    def _set_status(self, text: str) -> None:
+        self.label.setText(text)
+        self.setAccessibleName(text)
 
     def _schedule(self) -> None:
         if self.operations and self.isVisible() and not self.reduced_motion:
@@ -77,10 +84,10 @@ class LoadingIndicator(QWidget):
         self.image.setPixmap(self.frames[self.index])
         self._schedule()
 
-    def hideEvent(self, event) -> None:
+    def hideEvent(self, event: QHideEvent) -> None:
         self.timer.stop()
         super().hideEvent(event)
 
-    def showEvent(self, event) -> None:
+    def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         self._schedule()

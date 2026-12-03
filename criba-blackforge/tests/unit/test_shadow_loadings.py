@@ -60,3 +60,25 @@ def test_worker_terminal_signals_stop_only_own_loading(signal):
     assert not loading.operations
     assert loading.isHidden() and not loading.timer.isActive()
     loading.close()
+
+
+@pytest.mark.parametrize("finished", ["first", "second"])
+def test_accessible_loading_name_tracks_remaining_operation(finished):
+    QApplication.instance() or QApplication([])
+    loading = LoadingIndicator("flujo_energia", QSize(210, 54))
+    try:
+        labels = {"first": "Generando ideas…", "second": "Interpretando…"}
+        for token, label in labels.items():
+            loading.begin(token, label)
+        assert loading.accessibleName() == loading.label.text() == labels["second"]
+
+        loading.finish(finished)
+
+        remaining = next(token for token in labels if token != finished)
+        assert loading.accessibleName() == loading.label.text() == labels[remaining]
+        assert loading.isVisible()
+        loading.finish(remaining)
+        assert loading.isHidden()
+        assert loading.accessibleName() == ""
+    finally:
+        loading.close()
