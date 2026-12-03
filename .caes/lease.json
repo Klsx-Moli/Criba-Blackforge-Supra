@@ -1,11 +1,11 @@
 {
   "base_head": "231739a9c9cd6935905e8314230fcc3e15ea131c",
   "fencing_epoch": 30,
-  "heartbeat_utc": "2026-12-03T09:14:07.429Z",
-  "lease_utc": "2026-12-03T09:17:07.429Z",
+  "heartbeat_utc": "2026-12-03T09:14:23.220Z",
+  "lease_utc": "2026-12-03T09:17:23.220Z",
   "mode": "caes-supervised",
   "run_id": "1a23b2eb8c52358f632e21c4",
   "schema": 1,
-  "state": "RUNNING",
+  "state": "FAILED",
   "proof": "atomic_tree_test"
 }
