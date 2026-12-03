@@ -10,9 +10,9 @@ import ast
 import contextlib
 import hashlib
 import io
-import json
 import logging
 import time
+from copy import deepcopy
 from typing import Any, Literal
 
 from .models import (
@@ -23,8 +23,10 @@ from .models import (
     Subtask,
     TaskmasterStage,
     VerificationReport,
+    bind_verification_report,
     candidate_execution_identity,
     current_authoritative_execution,
+    delivery_payload_bytes,
 )
 from .state import state_manager
 
@@ -134,8 +136,14 @@ def synthesize_strategy(
     Returns:
         Formulated candidates and the automatically selected best pathway.
     """
-    posture = state_manager.get_project(project_id)
-    if not posture or not posture.decomposition:
+    if type(allow_disruptive) is not bool:
+        raise ValueError("allow_disruptive must be a boolean")
+    # The only implemented feedback strategy is DISRUPTIVE. Do not relabel
+    # it as a different paradigm or mutate the project without permission.
+    if error_feedback and not allow_disruptive:
+        raise ValueError("disruptive feedback strategy is not authorized")
+    posture, snapshot = state_manager.get_project_snapshot(project_id)
+    if not posture.decomposition:
         raise KeyError(f"Project '{project_id}' must be structured before synthesizing strategies.")
 
     obj = posture.decomposition.core_objective
@@ -202,7 +210,9 @@ def synthesize_strategy(
             )
 
     candidates = candidates[: max(1, pathways_count)]
-    updated = state_manager.add_candidates(project_id, candidates, select_best=True)
+    updated = state_manager.add_candidates(
+        project_id, candidates, select_best=True, expected_snapshot=snapshot,
+    )
 
     return {
         "status": "success",
@@ -238,9 +248,7 @@ def verify_solution(
         Scoped coverage report. confidence_score is a coverage fraction, not a
         probability of real-world success.
     """
-    posture = state_manager.get_project(project_id)
-    if not posture:
-        raise KeyError(f"Project '{project_id}' not found.")
+    posture, snapshot = state_manager.get_project_snapshot(project_id)
 
     target_candidate = None
     if candidate_id:
@@ -312,7 +320,8 @@ def verify_solution(
         evidence=evidence,
     )
 
-    state_manager.record_verification(project_id, report)
+    report = bind_verification_report(posture, report)
+    state_manager.record_verification(project_id, report, expected_snapshot=snapshot)
     return {
         "status": "success",
         "project_id": project_id,
@@ -419,15 +428,6 @@ MAX_CODE_SIZE = 64 * 1024
 MAX_OUTPUT_SIZE = 64 * 1024
 
 
-def _selected_candidate_identity(project_id: str) -> dict[str, str] | None:
-    """Resolve execution identity from persisted SUPRA state, never caller claims."""
-    posture = state_manager.get_project(project_id)
-    if posture is None:
-        raise KeyError(f"Project '{project_id}' not found.")
-    candidate = posture.selected_candidate
-    return candidate_execution_identity(candidate) if candidate is not None else None
-
-
 def _protocol_version_for_code(code: str) -> str:
     payload = f"{RESTRICTED_PROTOCOL_FAMILY}\n{code}"
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -502,7 +502,9 @@ def restricted_python_executor(
     if len(code.encode("utf-8")) > MAX_CODE_SIZE:
         raise ValueError(f"Code exceeds MAX_CODE_SIZE ({MAX_CODE_SIZE} bytes)")
 
-    resolved_identity = _selected_candidate_identity(project_id)
+    posture, snapshot = state_manager.get_project_snapshot(project_id)
+    candidate = posture.selected_candidate
+    resolved_identity = candidate_execution_identity(candidate) if candidate is not None else None
     resolved_protocol = _protocol_version_for_code(code)
     if resolved_identity is not None:
         assertions = {
@@ -525,7 +527,9 @@ def restricted_python_executor(
         bound_mechanism_version = None
         bound_claim_id = None
 
-    attempt_id, attempt_generation = state_manager.issue_restricted_execution_attempt(project_id)
+    attempt_id, attempt_generation = state_manager.issue_restricted_execution_attempt(
+        project_id, expected_snapshot=snapshot,
+    )
     start_time = time.monotonic()
     try:
         parsed = ast.parse(code)
@@ -573,12 +577,15 @@ def restricted_python_executor(
             duration_ms=round(duration_ms, 2),
         )
 
-    posture = state_manager.record_restricted_execution(project_id, result)
+    posture = state_manager.record_restricted_execution(project_id, result, return_snapshot=True)
+    recorded = next(
+        item for item in posture.restricted_execution_results if item.execution_id == result.execution_id
+    )
     return {
         "status": "success",
         "project_id": project_id,
         "stage": posture.stage.value,
-        "restricted_execution_result": result.model_dump(),
+        "restricted_execution_result": recorded.model_dump(),
     }
 
 
@@ -609,9 +616,7 @@ def record_checkpoint(
     Returns:
         Final deliverable payload and cryptographic audit hash.
     """
-    posture = state_manager.get_project(project_id)
-    if not posture:
-        raise KeyError(f"Project '{project_id}' not found.")
+    posture, snapshot = state_manager.get_project_snapshot(project_id)
 
     h0_statement = null_hypothesis_h0 or (
         f"H0: The autonomous architecture '{posture.selected_candidate.pathway_name if posture.selected_candidate else 'Default'}' "
@@ -689,6 +694,7 @@ def record_checkpoint(
         "restricted_execution_identity_bound": bool(
             latest_execution and latest_execution.identity_bound
         ),
+        "derived_execution_state_revalidated": True,
         "scientific_status": "NOT_VALIDATED",
         "discriminant_protocol_status": "NOT_ESTABLISHED",
         "independent_confirmation_status": "NOT_ESTABLISHED",
@@ -700,11 +706,14 @@ def record_checkpoint(
             "verification_report_id": (
                 posture.verification.report_id if posture.verification else None
             ),
+            "verification_binding": (
+                posture.verification.verification_binding if posture.verification else None
+            ),
             "restricted_execution_ids": [
                 item.execution_id for item in posture.restricted_execution_results
             ],
             "scope": "SUPRA_WORKFLOW_TELEMETRY",
-            "transformation": "record_checkpoint_payload_v2",
+            "transformation": "record_checkpoint_payload_v3",
         },
         "integrity_semantics": "SHA256_OF_SERIALIZED_PAYLOAD_NOT_TRUTH",
         "checkpoints_count": len(posture.checkpoints) + 1,
@@ -714,16 +723,16 @@ def record_checkpoint(
         payload["model_assistance"] = provider_metadata
 
     # Generate SHA-256 integrity hash
-    raw_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+    raw_bytes = delivery_payload_bytes(payload)
     payload["audit_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
 
-    completed = state_manager.complete_project(project_id, payload)
+    completed = state_manager.complete_project(project_id, payload, expected_snapshot=snapshot)
 
     return {
         "status": "success",
         "project_id": project_id,
         "stage": completed.stage.value,
-        "final_deliverable": payload,
+        "final_deliverable": deepcopy(completed.final_output),
     }
 
 

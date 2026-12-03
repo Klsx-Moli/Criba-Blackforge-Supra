@@ -21,7 +21,7 @@ from test_dossier_batch_phase15_integration import (
     ENDPOINT, OnlyGet, lookup, prepared, project,
 )
 from test_shadow_supra_archived_get_phase22 import old_sheet
-from test_shadow_supra_stale_callback_phase09 import harness, window
+from test_shadow_supra_stale_callback_phase09 import harness as harness, window
 
 
 class Struct(SimpleNamespace):

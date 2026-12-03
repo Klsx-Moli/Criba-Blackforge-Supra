@@ -9,23 +9,26 @@ import hashlib
 import json
 from urllib.parse import urlsplit
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard, cast
 from uuid import uuid4
 
 from . import supra_dossier as sd
+from .json_guard import require_bounded_json_nesting
 
 SCHEMA = "criba-dossier-batch/1"
 JOURNAL = "dossier_batches.jsonl"
 DISPATCH_POLICY = "criba-single-worker-dispatch/1"
 
 
-def _exact(value: object) -> bool:
+def _exact(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
 def _canonical(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    require_bounded_json_nesting(payload)
+    return payload
 
 
 def _fingerprint(dossiers: list[dict[str, Any]]) -> str:
@@ -54,7 +57,7 @@ def _validate(dossiers: list[dict[str, Any]]) -> tuple[str | None, str]:
     if any(p.get("estado") != "SUPRA_EJECUCION_PENDIENTE" for p in dossiers):
         raise ValueError("batch contains non-pending dossier")
     _canonical(dossiers)
-    return runs[0] or None, next(iter(problems))
+    return cast(str | None, runs[0] or None), cast(str, next(iter(problems)))
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -83,6 +86,7 @@ def _events(path: Path) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for index, line in enumerate(lines):
         try:
+            require_bounded_json_nesting(line)
             rec = json.loads(line, object_pairs_hook=_unique_pairs,
                              parse_constant=_bad_constant)
         except (UnicodeDecodeError, ValueError) as exc:
@@ -107,6 +111,8 @@ def _state(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             if key in batches:
                 raise ValueError("duplicate batch preparation")
             dossiers = event.get("dossiers")
+            if not isinstance(dossiers, list):
+                raise ValueError("batch requires at least one dossier")
             run, problem = _validate(dossiers)
             if event.get("run_id") != run or event.get("problema") != problem:
                 raise ValueError("batch intent lineage mismatch")
@@ -318,9 +324,10 @@ def _exigir_historial_dossiers_integro_para_post(directory: Path) -> None:
         return
     with path.open("rb") as stream:
         for line in stream:
-            if not line.endswith(b"\\n"):
+            if not line.endswith(b"\n"):
                 raise ValueError("dossier history unterminated before POST")
             try:
+                require_bounded_json_nesting(line)
                 value = json.loads(
                     line, object_pairs_hook=_unique_pairs,
                     parse_constant=_bad_constant,
@@ -611,7 +618,7 @@ def reclamar_inicio_envio_remoto(
             raise ValueError("remote dispatch local dossier history changed")
         # Detached source owned by the worker. Later mutations to the input
         # list cannot change the exact on-wire payload after the fsynced claim.
-        safe_payload = json.loads(_canonical(original))
+        safe_payload: list[dict[str, Any]] = json.loads(_canonical(original))
         sd._append_historial(
             directory / JOURNAL,
             _event("REMOTE_DISPATCH_STARTED", batch_id, endpoint=origin,

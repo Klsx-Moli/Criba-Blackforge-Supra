@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .profile_paths import profile_root
 
 from .constants import (
     DEFAULT_DB,
@@ -47,35 +50,53 @@ def _decode_combo_key(raw_value: object) -> tuple[str, str] | None:
 
 
 class Storage:
-    def __init__(self, path: Path | str | None = DEFAULT_DB) -> None:
-        self.path = Path(path or DEFAULT_DB)
+    def __init__(self, path: Path | str | None = None) -> None:
+        default = (profile_root() / "criba.sqlite3"
+                   if os.environ.get("CRIBASHADOW_HOME") else DEFAULT_DB)
+        self.path = Path(path or default)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.initialize()
 
-    def connect(self) -> sqlite3.Connection:
-        # timeout mas alto: initialize() ejecuta DDL idempotente en cada
-        # conexion y, bajo escritores concurrentes, 3s no bastaba (el test
-        # de concurrencia de BLACKFORGE fallaba con "database is locked").
+    def _connect_raw(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.path, timeout=30)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA foreign_keys = ON")
-        con.execute("PRAGMA journal_mode = WAL")
-        # busy_timeout explicito: hace que un escritor espere en C en lugar
-        # de fallar en Python, tambien para las conexiones que llegan
-        # mientras otra sostiene el lock de escritura.
-        con.execute("PRAGMA busy_timeout = 30000")
-        return con
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("PRAGMA busy_timeout = 30000")
+            return con
+        except BaseException:
+            con.close()
+            raise
+
+    @staticmethod
+    def _check_schema_version(con: sqlite3.Connection) -> int:
+        version = int(con.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"La base usa una versión de esquema más nueva ({version}) "
+                f"que la soportada ({SCHEMA_VERSION})."
+            )
+        return version
+
+    def connect(self) -> sqlite3.Connection:
+        con = self._connect_raw()
+        try:
+            self._check_schema_version(con)
+            con.execute("PRAGMA journal_mode = WAL")
+            return con
+        except BaseException:
+            con.close()
+            raise
 
     def initialize(self) -> None:
-        con = self.connect()
+        # Do not change journal mode or schema on an unsupported database.
+        # SQLite's legacy transaction mode does not implicitly begin for DDL.
+        con = self._connect_raw()
         try:
-            current_version = int(con.execute("PRAGMA user_version").fetchone()[0])
-            if current_version > SCHEMA_VERSION:
-                raise RuntimeError(
-                    f"La base usa una versión de esquema más nueva ({current_version}) "
-                    f"que la soportada ({SCHEMA_VERSION})."
-                )
+            self._check_schema_version(con)
             with con:
+                con.execute("BEGIN IMMEDIATE")
+                current_version = self._check_schema_version(con)
                 con.execute('''CREATE TABLE IF NOT EXISTS sessions (
                   id TEXT PRIMARY KEY, created_at TEXT NOT NULL, query_hash TEXT NOT NULL,
                   query TEXT NOT NULL, current_id TEXT NOT NULL, status TEXT NOT NULL,
@@ -132,6 +153,7 @@ class Storage:
                   PRIMARY KEY (scope, attempt, request_sha256))''')
                 if current_version < SCHEMA_VERSION:
                     con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            con.execute("PRAGMA journal_mode = WAL")
         finally:
             con.close()
 

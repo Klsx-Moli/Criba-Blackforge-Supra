@@ -17,7 +17,7 @@ from criba import supra_dossier as sd
 from criba.ui import actions
 from test_dossier_batch_phase15_integration import ENDPOINT, dossiers
 from test_shadow_supra_archived_get_phase22 import old_sheet
-from test_shadow_supra_stale_callback_phase09 import harness, window
+from test_shadow_supra_stale_callback_phase09 import harness as harness, window
 
 
 def _prepared(tmp_path):
@@ -230,7 +230,7 @@ def qapp():
 def test_real_shadow_zero_proposal_prepared_shows_first_dispatch_consent(
     qapp, tmp_path, monkeypatch,
 ):
-    from criba.ui.main_window import CribaMainWindow
+    from shadow_window import ShadowWindow
 
     _prepared(tmp_path)
     monkeypatch.setattr(sd, "_dossiers_dir", lambda override=None: tmp_path)
@@ -244,7 +244,7 @@ def test_real_shadow_zero_proposal_prepared_shows_first_dispatch_consent(
             "survived_search": 0,
         },
     }
-    win = CribaMainWindow(database=tmp_path / "f23-shadow.sqlite")
+    win = ShadowWindow(database=str(tmp_path / "f23-shadow.sqlite"))
     try:
         win.problem = "Synthetic recovery problem"
         actions._on_invented(win, sheet)

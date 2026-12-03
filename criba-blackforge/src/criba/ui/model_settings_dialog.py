@@ -549,7 +549,10 @@ class ModelSettingsDialog(QDialog):
             )
             return
         try:
-            destination = save_model_settings(self.settings, self._settings_open_path)
+            destination = save_model_settings(
+                self.settings, self._settings_open_path,
+                expected_bytes=self._settings_open_bytes,
+            )
         except OSError as exc:
             QMessageBox.warning(self, "Modelos IA", f"No se pudo guardar:\n{exc}")
             return

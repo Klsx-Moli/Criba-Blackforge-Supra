@@ -22,6 +22,7 @@ from .. import __version__ as ENGINE_VERSION
 from ..engine import activate
 from .i18n import t as _t
 from .ranking import RankingModel
+from .supra_viewport import reveal_supra_viewport, select_supra_tab
 from .widgets import set_chip
 
 MUTATORS = ("navNuevaIdea", "navGenerar", "navInventar", "navEvaluar", "navRed")
@@ -314,10 +315,18 @@ def _enhance_packet_async(packet: dict[str, Any]) -> None:
     try:
         from ..model_runtime import enhance_criba_packet
         enhance_criba_packet(packet)
-        packet["semantic_generation"]["status"] = "ok"
+        # The runtime, not worker completion, owns semantic generation status.
+        semantic = packet.get("semantic_generation")
+        if (not isinstance(semantic, dict) or semantic.get("status") not in (
+                "ok", "partial", "fallback", "disabled", "empty")):
+            packet["semantic_generation"] = {
+                "status": "fallback",
+                "error": "El runtime no devolvió un estado semántico válido.",
+            }
     except Exception as exc:
-        packet["semantic_generation"]["status"] = "fallback"
-        packet["semantic_generation"]["error"] = str(exc)
+        packet["semantic_generation"] = {
+            "status": "fallback", "error": str(exc),
+        }
 
 
 def on_generar(win: Any) -> None:
@@ -467,8 +476,19 @@ def on_inventar(win: Any) -> None:
                    "Selecciona y activa primero un modelo desde Hermes, Ollama o GGUF. "
                    "OpenCode está disponible solo para explorar el catálogo.")
         return
-    if chosen == "local_llama":
-        if _shadow_local_active_identity() is None:
+    local_state_at_queue = None
+    if selected is not None and chosen == "local_llama":
+        try:
+            local_state_at_queue = _local_run_state_snapshot()
+        except ValueError:
+            show_error(
+                win, "Modelo local · configuración",
+                "No es seguro leer el perfil actual. Revisa el archivo "
+                "de configuración antes de generar."
+            )
+            return
+        active = _shadow_local_active_identity(snapshot=local_state_at_queue)
+        if active is None:
             show_error(
                 win, "Modelo local · identidad",
                 "No hay perfil local activo, o CRIBA_LOCAL_MODEL/CRIBA_LOCAL_BASE "
@@ -482,8 +502,8 @@ def on_inventar(win: Any) -> None:
             )
             if pinned is not None and (
                 not isinstance(pinned, (tuple, list)) or len(pinned) != 2
-                or (active.backend, active.model) != tuple(pinned)
-                or active.endpoint.rstrip("/") != "http://127.0.0.1:11434"
+                or active[:2] != tuple(pinned)
+                or active[2] != "http://127.0.0.1:11434"
             ):
                 show_error(
                     win, "Ollama · perfil cambiado",
@@ -552,17 +572,6 @@ def on_inventar(win: Any) -> None:
                 win, "Hermes · consentimiento caducado",
                 "El modelo, problema, ajustes o conexión cambiaron durante "
                 "la autorización. Revisa la selección y vuelve a confirmar."
-            )
-            return
-    local_state_at_queue = None
-    if selected is not None and chosen == "local_llama":
-        try:
-            local_state_at_queue = _local_run_state_snapshot()
-        except ValueError:
-            show_error(
-                win, "Modelo local · configuración",
-                "No es seguro leer el perfil actual. Revisa el archivo "
-                "de configuración antes de generar."
             )
             return
     _cancelar_protocolo_pendiente(win)
@@ -1070,28 +1079,24 @@ def on_guardar(win: Any) -> None:
 # ---------------------------------------------------------------------------
 def on_historial(win: Any) -> None:
     win.nav["navHistorial"].setChecked(True)
-    from .dialogs import show_history
+    from .dialogs import is_blackforge_history, show_blackforge_history, show_history
 
     try:
         loaded = show_history(win)
     finally:
         win.nav["navHistorial"].setChecked(False)
     if loaded:
-        _cancelar_protocolo_pendiente(win)
         packet = loaded["packet"]
+        if is_blackforge_history(packet):
+            show_blackforge_history(win, packet)
+            return
+        _cancelar_protocolo_pendiente(win)
         if packet.get("kind") == "invention_sheet":
             sheet = packet["sheet"]
             _apply_new_problem(win, sheet["query"])
             _on_invented(win, sheet)
             win.candidates.show_interpreter_entry(packet.get("selected_index", 0))
             _activity(win, "cyan", "Propuesta recuperada del historial; no se ha regenerado")
-            return
-        # Blackforge sessions use a different packet shape (ideas at top level,
-        # selected_current.id == 'blackforge'); route them to the BF screen
-        # instead of the CRIBA evaluator, which expects innovation.ideas.
-        sc = packet.get("selected_current", {})
-        if isinstance(sc, dict) and sc.get("id") == "blackforge":
-            win.show_blackforge_page(history_packet=packet)
             return
         win.packet = packet
         win.problem = packet.get("original_query", "")
@@ -1467,15 +1472,24 @@ def _hermes_run_env_snapshot() -> tuple[str | None, ...]:
     ))
 
 
-def _shadow_local_active_identity() -> tuple[str, str, str] | None:
+def _shadow_local_active_identity(
+    *, snapshot: tuple[str, bytes | None, tuple[str | None, ...]] | None = None,
+) -> tuple[str, str, str] | None:
     """Return active local profile identity only if runtime overrides agree."""
-    from ..model_config import load_model_settings
+    from ..model_config import load_model_settings, load_model_settings_bytes
 
-    settings = load_model_settings()
+    if snapshot is None:
+        settings = load_model_settings()
+        override_model = os.environ.get("CRIBA_LOCAL_MODEL", "").strip()
+        override_base = os.environ.get("CRIBA_LOCAL_BASE", "").strip()
+    else:
+        settings = load_model_settings_bytes(snapshot[1])
+        _, _, base, model, _ = snapshot[2]
+        override_model = (model or "").strip()
+        override_base = (base or "").strip()
     profile = settings.active_profile() if settings.enabled else None
     if profile is None or not profile.model or not profile.endpoint:
         return None
-    override_model = os.environ.get("CRIBA_LOCAL_MODEL", "").strip()
     if override_model and override_model != profile.model:
         return None
 
@@ -1483,9 +1497,10 @@ def _shadow_local_active_identity() -> tuple[str, str, str] | None:
         base = value.rstrip("/")
         return base[:-3] if base.endswith("/v1") else base
 
-    override_base = os.environ.get("CRIBA_LOCAL_BASE", "").strip()
     if (override_base and
             canonical_endpoint(override_base) != canonical_endpoint(profile.endpoint)):
+        return None
+    if profile.backend == "ollama" and profile.endpoint.rstrip("/").endswith("/v1"):
         return None
     return (profile.backend, profile.model, canonical_endpoint(profile.endpoint))
 
@@ -1789,7 +1804,7 @@ def _activate_ollama_choice(win: Any, model_id: str) -> bool:
     try:
         # Do not re-resolve the environment-controlled path after consent.
         # Otherwise A's verified state can overwrite unreviewed file B.
-        save_model_settings(settings, config_path)
+        save_model_settings(settings, config_path, expected_bytes=before_bytes)
     except OSError:
         return False
     return True
@@ -1802,6 +1817,12 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
         return
     data = selector.itemData(index)
     cards = getattr(win, "topcards", None)
+    refresh = getattr(win, "refresh_model_state", None)
+
+    def refresh_labels() -> None:
+        if callable(refresh):
+            refresh()
+
     # A -> B -> A must not accept the first A's late catalog as the new A.
     generation = int(getattr(win, "_model_source_generation", 0)) + 1
     win._model_source_generation = generation
@@ -1825,6 +1846,7 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
             else None
         )
         _start_worker(win, worker)
+        refresh_labels()
         return
     if isinstance(data, (tuple, list)) and len(data) == 2:
         backend, model = data
@@ -1834,6 +1856,7 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
                     f"OpenCode · {model}: catálogo disponible, "
                     "sin adaptador de interpretación seguro. NO EJECUTABLE."
                 )
+            refresh_labels()
             return
         if backend == "ollama_catalog":
             if not _activate_ollama_choice(win, str(model)):
@@ -1841,6 +1864,7 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
                     cards.interpreter_status.setText(
                         "Ollama: activación cancelada o no guardada. No se activó."
                     )
+                refresh_labels()
                 return
             selector.setItemData(index, "local_llama")
             selector.setItemData(
@@ -1862,9 +1886,7 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
             if data is None else
             f"Seleccionado · {label} · disponibilidad al generar; no acreditado"
         )
-    refresh = getattr(win, "refresh_model_state", None)
-    if callable(refresh):
-        refresh()
+    refresh_labels()
 
 
 # ---------------------------------------------------------------------------
@@ -1977,7 +1999,12 @@ def _execute_supra_dossiers(
             )
             # GET is mandatory: POST success alone does not prove durable
             # readback, and is not what a reopened Shadow instance consumes.
-            lookup = supra.get_project(result.project_id)
+            if batch_id is not None:
+                from ..dossier_batch_recovery import get_project_for_readback
+
+                lookup = get_project_for_readback(supra, result.project_id)
+            else:
+                lookup = supra.get_project(result.project_id)
             if batch_id is not None:
                 # Commit each verifiably persisted GET receipt BEFORE the
                 # next POST. If POST N+1 fails, receipt N survives restart,
@@ -2984,7 +3011,7 @@ def _on_supra_restore_done(
         candidates.supra_output.setPlainText(
             json.dumps(report, ensure_ascii=False, indent=2, default=str)
         )
-        candidates.output_tabs.setCurrentWidget(candidates.supra_output)
+        select_supra_tab(candidates)
         candidates.show_state_only()
     read = report["read"]
     win.refs["ideaTitle"].setText(f"SUPRA recuperado · {report['project_id']}")
@@ -2994,12 +3021,6 @@ def _on_supra_restore_done(
             f"SUPRA previo: {read['status']} · {read['scientific_status']} · "
             f"{_artifact_text(read)}"
         )
-        scroll = getattr(win, "right_panel_scroll", None)
-        if scroll is not None:
-            scroll.ensureWidgetVisible(status_label, 8, 8)
-    scroller = getattr(win, "candidates_scroll", None)
-    if scroller is not None:
-        scroller.ensureWidgetVisible(win.refs["ideaTitle"], 12, 12)
     win.refs["ideaSummary"].setText(
         f"Resultado PREVIO recuperado mediante GET de {_provenance_text(read)} · "
         f"status {read['status']} · stage {read['stage']} · "
@@ -3019,6 +3040,7 @@ def _on_supra_restore_done(
     )
     from .dossier_workflow_view import apply_dossier_report
     apply_dossier_report(win, report)
+    reveal_supra_viewport(win)
 
 
 def _on_supra_restore_failed(
@@ -3341,9 +3363,6 @@ def _on_supra_vertical_done(
             f"SUPRA actual: {read['status']} · {read['scientific_status']} · "
             f"{_artifact_text(read)}"
         )
-        scroll = getattr(win, "right_panel_scroll", None)
-        if scroll is not None:
-            scroll.ensureWidgetVisible(status_label, 8, 8)
     r["ideaSummary"].setText(
         f"SUPRA leído de {_provenance_text(read)} ({read['status_source']}): "
         f"status {read['status']} · stage {read['stage']} · "
@@ -3363,11 +3382,6 @@ def _on_supra_vertical_done(
         )
     else:
         set_chip(r["ideaEstadoChip"], f"SUPRA {read['status']} ·Sin receipt", "exploracion")
-    # A label can be isVisibleTo(window) yet remain outside a scrolled
-    # viewport. Bring the *actual GET status* onto the view after updating it.
-    scroller = getattr(win, "candidates_scroll", None)
-    if scroller is not None:
-        scroller.ensureWidgetVisible(r["ideaTitle"], 12, 12)
     # El chip es el indicador de estado del panel. Sin encenderlo, el estado
     # real se escribía en un widget oculto y no llegaba a verse: el arranque
     # llama a set_detail_empty(True), que oculta el chip porque aún no hay
@@ -3379,10 +3393,8 @@ def _on_supra_vertical_done(
         candidates.supra_output.setPlainText(
             json.dumps(report, ensure_ascii=False, indent=2, default=str)
         )
-        candidates.output_tabs.setCurrentWidget(candidates.supra_output)
+        select_supra_tab(candidates)
         candidates.show_state_only()
-        if scroller is not None:
-            scroller.ensureWidgetVisible(r["ideaTitle"], 12, 12)
     _activity(
         win,
         "cyan",
@@ -3394,6 +3406,7 @@ def _on_supra_vertical_done(
     win.nav["navSupra"].set_state("done", f"{read['status']}/{read['stage']}")
     from .dossier_workflow_view import apply_dossier_report
     apply_dossier_report(win, report)
+    reveal_supra_viewport(win)
 
 
 def _on_supra_vertical_failed(

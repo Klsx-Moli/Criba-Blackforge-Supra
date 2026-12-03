@@ -17,6 +17,8 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ..profile_paths import profile_root
+
 from .contracts import EvidenceDocument, EvidenceFragment
 from .registry import Technique, TechniqueRegistry
 
@@ -168,14 +170,11 @@ def _graph_call(class_path: str, *, required: tuple[str, ...] = (),
                 optional: dict[str, Any] | None = None) -> InputAdapter:
     """Operadores de grafo: instancia sobre IntelligenceStore (db_path opcional)."""
     def adapter(problem: str, params: Mapping[str, Any], _docs: list[EvidenceDocument]):
-        import os
         from importlib import import_module
-        from pathlib import Path as _Path
 
         module_name, class_name = class_path.rsplit(".", 1)
         db_path = params.get("db_path") or (
-            _Path(os.environ.get("LOCALAPPDATA") or __import__("pathlib").Path.home())
-            / "CRIBA-Blackforge" / "intelligence.sqlite3"
+            profile_root() / "intelligence.sqlite3"
         )
         from .graph.store import SQLiteKnowledgeGraphStore
 

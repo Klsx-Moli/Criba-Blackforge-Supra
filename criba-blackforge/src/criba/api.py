@@ -9,7 +9,7 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 from .catalog import currents, methods
-from .constants import MAX_QUERY_CHARS
+from .constants import MAX_QUERY_CHARS, MAX_SUPPORTING_METHODS
 from .engine import activate, build_prompt
 from .storage import Storage
 from .version import __version__
@@ -230,7 +230,7 @@ def create_app(database: DatabasePath = None) -> Any:
         query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
         current: str = "auto"
         mode: str = "balanced"
-        supporting_methods: int = Field(default=4, ge=1, le=8, strict=True)
+        supporting_methods: int = Field(default=4, ge=1, le=MAX_SUPPORTING_METHODS, strict=True)
         context: dict[str, Any] = Field(default_factory=dict)
         safety_level: str = "strict"
         manual_methods: list[str] | None = None

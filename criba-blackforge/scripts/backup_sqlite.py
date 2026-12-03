@@ -12,6 +12,8 @@ import hashlib
 import os
 import sqlite3
 import sys
+import tempfile
+from contextlib import closing
 from pathlib import Path
 
 
@@ -43,30 +45,39 @@ def backup_sqlite(origen: str, destino: str) -> dict:
 
     if not origen_path.exists():
         raise FileNotFoundError(f"origen no existe: {origen}")
-    if destino_path.exists():
+    if os.path.lexists(destino_path):
         raise FileExistsError(f"destino ya existe, no se sobrescribe: {destino}")
 
-    # Backup con conexiones cerradas correctamente
-    src = sqlite3.connect(f"file:{origen_path}?mode=ro", uri=True)
-    try:
-        dst = sqlite3.connect(str(destino_path))
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
-
-    # Verificar la copia
-    check = sqlite3.connect(str(destino_path))
-    try:
-        result = check.execute("PRAGMA integrity_check;").fetchone()
-    finally:
-        check.close()
-
-    integrity = result[0] if result else "unknown"
-    sha = sha256_file(destino_path)
-    size = destino_path.stat().st_size
+    # Build and verify a private copy on the destination filesystem. A failed
+    # operation must not leave the final path occupied by an invalid backup.
+    with tempfile.TemporaryDirectory(prefix=".sqlite-backup-", dir=destino_path.parent) as stage:
+        staged = Path(stage) / "backup.sqlite"
+        source_uri = origen_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True)) as src:
+            with closing(sqlite3.connect(str(staged))) as dst:
+                src.backup(dst)
+                # A standalone backup must not depend on WAL/SHM sidecars.
+                mode = dst.execute("PRAGMA journal_mode=DELETE").fetchone()
+                if mode != ("delete",):
+                    raise sqlite3.DatabaseError("backup journal mode is not DELETE")
+        # Only the private copy is opened read-write: some SQLite builds skip
+        # CHECK constraints during integrity_check on a read-only connection.
+        with closing(sqlite3.connect(staged.resolve().as_uri() + "?mode=rw", uri=True)) as check:
+            results = check.execute("PRAGMA integrity_check;").fetchall()
+        if results != [("ok",)]:
+            raise sqlite3.DatabaseError(f"backup integrity_check failed: {results!r}")
+        integrity = "ok"
+        sha = sha256_file(staged)
+        size = staged.stat().st_size
+        with staged.open("r+b") as f:
+            os.fsync(f.fileno())
+        # Atomic create-if-absent, including a racing writer or dangling link.
+        # Windows rename fails if the destination exists. POSIX rename can
+        # overwrite, so use a hard link there. Never fall back to replace/copy.
+        if os.name == "nt":
+            os.rename(staged, destino_path)
+        else:
+            os.link(staged, destino_path)
 
     return {
         "destino": str(destino_path),

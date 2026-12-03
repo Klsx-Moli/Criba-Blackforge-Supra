@@ -682,7 +682,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"blackforge-gui", "blackforge_gui"}:
             from .blackforge_gui import run as run_blackforge_gui
 
-            gui_result = run_blackforge_gui()
+            gui_result = (run_blackforge_gui(database=args.database)
+                          if args.database is not None else run_blackforge_gui())
             return gui_result if isinstance(gui_result, int) else 0
 
         if args.command == "hybrid":

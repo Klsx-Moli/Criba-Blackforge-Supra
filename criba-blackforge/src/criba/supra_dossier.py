@@ -14,13 +14,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
+
+from .json_guard import require_bounded_json_nesting
 from typing import Any, TypeGuard
+
+from .profile_paths import profile_root
 from uuid import uuid4
 
 DOSSIER_RESULT_SEMANTICS_VERSION = 3
@@ -171,11 +176,7 @@ def preparar_dossier_desde_idea(
 def _dossiers_dir(override: Path | None = None) -> Path:
     if override is not None:
         return override
-    shadow_home = os.environ.get("CRIBASHADOW_HOME")
-    if shadow_home:
-        return Path(shadow_home) / "dossiers"
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "CRIBA-Blackforge"
-    return base / "dossiers"
+    return profile_root() / "dossiers"
 
 
 def _contexto(dossier: dict[str, Any]) -> dict[str, Any]:
@@ -192,7 +193,7 @@ def _historial_exclusive(directory: Path) -> Iterator[None]:
     """
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".dossiers.jsonl.lock").open("a+b") as stream:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             stream.seek(0, os.SEEK_END)
@@ -223,6 +224,7 @@ def _append_historial(path: Path, record: dict[str, Any]) -> None:
     cannot be decoded. The following complete record starts on a new line.
     """
     payload = json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    require_bounded_json_nesting(payload)
     with path.open("a+b") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell():
@@ -260,10 +262,11 @@ def _leer_historial(
     with path.open("rb") as stream:
         for line in stream:
             try:
+                require_bounded_json_nesting(line)
                 rec = json.loads(
                     line, object_pairs_hook=unique, parse_constant=nonfinite
                 )
-            except (UnicodeDecodeError, ValueError):
+            except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):
                 continue
             if not isinstance(rec, dict):
                 continue

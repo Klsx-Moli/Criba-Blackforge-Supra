@@ -30,6 +30,8 @@ def offline_inference_boundary(monkeypatch, tmp_path, request):
     # %LOCALAPPDATA%/CRIBA-Blackforge/intelligence.sqlite3. Isolation of
     # CRIBA_MODEL_CONFIG alone does NOT protect that store. Route each test
     # to its own temporary app-data directory before any model work starts.
+    monkeypatch.delenv("CRIBASHADOW_HOME", raising=False)
+    monkeypatch.delenv("SUPRA_ENDPOINT", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "isolated-appdata"))
     monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "isolated-model-settings.json"))
     install_offline_guard(monkeypatch, live_proxy=bool(ledger_path))

@@ -127,7 +127,7 @@ class SupraClientConfig:
     timeout: float = 30.0
 
     @classmethod
-    def from_env(cls) -> "SupraClientConfig":
+    def from_env(cls) -> SupraClientConfig:
         return cls(
             endpoint=os.getenv("SUPRA_ENDPOINT", "http://127.0.0.1:8000").strip(),
             # SUPRA_API_TOKEN authenticates requests TO the SUPRA service.
@@ -143,6 +143,191 @@ class SupraClientConfig:
 _TERMINAL_STAGES = frozenset({"COMPLETED", "BLOCKED", "FAILED"})
 
 
+def _canonical_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", value))
+
+
+def _canonical_generation(value: object) -> bool:
+    return type(value) is int and 1 <= value <= (1 << 53) - 1
+
+
+def _nonblank(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _check_restricted_completion(
+    *,
+    posture: dict[str, Any],
+    project_id: str,
+    status_scope: str | None,
+    verification_scope: object,
+    scientific_status: str | None,
+    planning_receipt_status: str,
+    mechanism_execution_status: str,
+) -> None:
+    """Check consistency of the SUPRA restricted-workflow wire projection.
+
+    A bound restricted PASS is useful workflow telemetry, not independent
+    proof, authentication, OS isolation or permission to execute untrusted code.
+    Do not import SUPRA internals into the canonical CRIBA client.
+    """
+    def reject(reason: str) -> None:
+        raise ValueError(f"SUPRA restricted completion contract: {reason}")
+
+    if (status_scope != "WORKFLOW_EXECUTION_ONLY"
+            or verification_scope != "TEXTUAL_STRATEGY_COVERAGE"
+            or scientific_status != "NOT_VALIDATED"):
+        reject("invalid outcome scope")
+    if (posture.get("project_id") != project_id
+            or posture.get("stage") != "COMPLETED"
+            or posture.get("error_message") is not None):
+        reject("inconsistent posture identity or stage")
+    candidate = posture.get("selected_candidate")
+    candidates = posture.get("candidates")
+    if not isinstance(candidate, dict) or not isinstance(candidates, list):
+        raise ValueError("SUPRA restricted completion contract: missing selected candidate")
+    candidate_id = candidate.get("candidate_id")
+    if (not _nonblank(candidate_id)
+            or any(not isinstance(item, dict) for item in candidates)
+            or [item for item in candidates if item.get("candidate_id") == candidate_id]
+            != [candidate]):
+        reject("selected candidate is not uniquely represented")
+    report = posture.get("verification")
+    if (not isinstance(report, dict) or report.get("verdict") != "PASS"
+            or report.get("candidate_id") != candidate_id
+            or report.get("verification_scope") != "TEXTUAL_STRATEGY_COVERAGE"
+            or not _nonblank(report.get("report_id"))):
+        raise ValueError("SUPRA restricted completion contract: inconsistent verification")
+
+    # Wire semantics of candidate_execution_identity (SUPRA), not a claim
+    # about the correctness of the candidate or of the executed mechanism.
+    hypothesis = candidate.get("hypothesis")
+    plan = candidate.get("action_plan")
+    if (not isinstance(hypothesis, str) or not isinstance(candidate.get("pathway_name"), str)
+            or not isinstance(plan, list) or any(not isinstance(step, str) for step in plan)):
+        raise ValueError("SUPRA restricted completion contract: malformed candidate")
+    mechanism = json.dumps(
+        {
+            key: candidate[key]
+            for key in ("candidate_id", "pathway_name", "hypothesis", "action_plan")
+        },
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    expected_mechanism = "sha256:" + hashlib.sha256(mechanism).hexdigest()
+    expected_claim = "claim-" + hashlib.sha256(hypothesis.encode("utf-8")).hexdigest()[:24]
+    attempt = posture.get("restricted_execution_attempt_id")
+    generation = posture.get("restricted_execution_generation")
+    results = posture.get("restricted_execution_results")
+    if (not isinstance(attempt, str) or not re.fullmatch(r"attempt-[0-9a-f]{32}", attempt)
+            or not _canonical_generation(generation) or not isinstance(results, list)
+            or any(not isinstance(item, dict) for item in results)):
+        raise ValueError("SUPRA restricted completion contract: invalid current attempt")
+    execution_ids = [item.get("execution_id") for item in results]
+    if (any(not _nonblank(value) for value in execution_ids)
+            or len(set(execution_ids)) != len(execution_ids)):
+        reject("missing or ambiguous execution identity")
+    current = [item for item in results if item.get("attempt_id") == attempt]
+    if len(current) != 1:
+        reject("missing or ambiguous current attempt")
+    execution = current[0]
+    if (not _canonical_generation(execution.get("attempt_generation"))
+            or execution.get("attempt_generation") != generation
+            or type(execution.get("execution_semantics_version")) is not int
+            or execution.get("execution_semantics_version") != 2
+            or execution.get("candidate_id") != candidate_id
+            or execution.get("mechanism_version") != expected_mechanism
+            or execution.get("claim_id") != expected_claim
+            or not _canonical_sha256(execution.get("protocol_version"))
+            or execution.get("passed") is not True
+            or execution.get("identity_bound") is not True
+            or execution.get("observed_result") != "PASS"
+            or execution.get("error_type") is not None
+            or execution.get("execution_classification") != "RESTRICTED_EXECUTION"
+            or execution.get("result_scope") != "RESTRICTED_EXECUTION_ONLY"
+            or any(execution.get(key) is not False for key in (
+                "process_isolated", "secure_for_untrusted_code",
+                "side_effects_contained", "scientific_validation",
+            ))):
+        reject("inconsistent current restricted execution")
+
+    delivery = posture.get("final_output")
+    if (not isinstance(delivery, dict)
+            or delivery.get("project_id") != project_id
+            or delivery.get("workflow_status") != "COMPLETED"
+            or delivery.get("verification_verdict") != "PASS"
+            or delivery.get("verification_scope") != "TEXTUAL_STRATEGY_COVERAGE"
+            or delivery.get("scientific_status") != "NOT_VALIDATED"
+            or delivery.get("restricted_execution_identity_bound") is not True
+            or delivery.get("restricted_execution_status") != "BOUND_PASS"):
+        raise ValueError("SUPRA restricted completion contract: contradictory delivery view")
+    provenance = delivery.get("evidence_provenance")
+    if (not isinstance(provenance, dict)
+            or provenance.get("verification_report_id") != report.get("report_id")
+            or not isinstance(provenance.get("restricted_execution_ids"), list)
+            or execution.get("execution_id") not in provenance["restricted_execution_ids"]):
+        raise ValueError("SUPRA restricted completion contract: inconsistent delivery provenance")
+
+    # The versioned delivery format is a wire contract, not a signature.
+    # F52 (v2) remains readable; F53B (v3) commits the verification context.
+    transformation = provenance.get("transformation")
+    if (provenance.get("scope") != "SUPRA_WORKFLOW_TELEMETRY"
+            or transformation not in (
+                "record_checkpoint_payload_v2", "record_checkpoint_payload_v3")):
+        reject("unknown delivery provenance contract")
+    if transformation == "record_checkpoint_payload_v3":
+        binding = report.get("verification_binding")
+        if (not isinstance(binding, dict)
+                or binding.get("version") != "supra-verification-binding/1"
+                or not _canonical_generation(binding.get("generation"))
+                or not _canonical_generation(posture.get("verification_generation"))
+                or binding.get("generation") != posture.get("verification_generation")
+                or provenance.get("verification_binding") != binding):
+            raise ValueError(
+                "SUPRA restricted completion contract: inconsistent verification binding"
+            )
+        context = {
+            "version": "supra-verification-binding/1",
+            **{key: posture.get(key) for key in (
+                "project_id", "created_at", "objective", "criba_dossier_receipt",
+                "candidate_revision", "decomposition", "candidates", "selected_candidate",
+            )},
+            "candidate_id": candidate_id,
+        }
+        def wire_digest(value: Any) -> str:
+            raw = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                             separators=(",", ":"), allow_nan=False)
+            return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+        expected_binding = {
+            "version": "supra-verification-binding/1",
+            "generation": posture["verification_generation"],
+            "context_sha256": wire_digest(context),
+            "report_sha256": wire_digest({
+                "generation": posture["verification_generation"],
+                "report": {
+                    key: value for key, value in report.items() if key != "verification_binding"
+                },
+            }),
+        }
+        if binding != expected_binding:
+            reject("verification binding digest mismatch")
+    elif ("verification_generation" in posture or "verification_binding" in report
+          or "verification_binding" in provenance):
+        reject("v2 delivery cannot carry v3 verification binding")
+    receipt = posture.get("criba_dossier_receipt")
+    if receipt is None:
+        if (planning_receipt_status != "NOT_APPLICABLE"
+                or mechanism_execution_status != "NOT_APPLICABLE"):
+            reject("planning receipt missing")
+    elif (not isinstance(receipt, dict)
+            or planning_receipt_status != "PRESERVED_NOT_EXECUTED"
+            or mechanism_execution_status != "NOT_EXECUTED"
+            or receipt.get("receipt_scope") != "PLANNED_DISCRIMINANT_PROTOCOL_ONLY"
+            or receipt.get("execution_status") != "NOT_EXECUTED"
+            or receipt.get("scientific_status") != "NOT_VALIDATED"):
+        reject("planning receipt promoted beyond its scope")
+
+
 def _check_outcome_channels(
     *,
     status: str,
@@ -152,6 +337,13 @@ def _check_outcome_channels(
     verification_status: str,
     secure_sandbox_status: str,
     require_terminal: bool,
+    posture: dict[str, Any],
+    project_id: str,
+    status_scope: str | None,
+    verification_scope: object,
+    scientific_status: str | None,
+    planning_receipt_status: str,
+    mechanism_execution_status: str,
 ) -> None:
     """Enforce one completion rule for both the write and the read path.
 
@@ -185,14 +377,26 @@ def _check_outcome_channels(
         and stage not in _TERMINAL_STAGES
     )
 
-    if verification_status in {"FAIL", "NOT_EVALUATED"} and completed:
-        raise ValueError(
-            "SUPRA contract violation: failed/unevaluated verification cannot be COMPLETED"
-        )
-    if completed and secure_sandbox_status != "ISOLATED_BOUND_PASS":
-        raise ValueError(
-            "SUPRA contract violation: COMPLETED requires ISOLATED_BOUND_PASS"
-        )
+    if completed and verification_status != "PASS":
+        raise ValueError("SUPRA contract violation: COMPLETED requires verification PASS")
+    if completed:
+        if secure_sandbox_status == "RESTRICTED_BOUND_PASS_NOT_ISOLATED":
+            _check_restricted_completion(
+                posture=posture, project_id=project_id, status_scope=status_scope,
+                verification_scope=verification_scope, scientific_status=scientific_status,
+                planning_receipt_status=planning_receipt_status,
+                mechanism_execution_status=mechanism_execution_status,
+            )
+        elif secure_sandbox_status != "ISOLATED_BOUND_PASS":
+            raise ValueError(
+                "SUPRA contract violation: COMPLETED requires declared bound execution"
+            )
+        elif "restricted_execution_results" in posture or "sandbox_results" in posture:
+            # Retain the historical isolated summary contract for legacy
+            # adapters, but reject relabelling actual restricted telemetry.
+            raise ValueError(
+                "SUPRA contract violation: restricted telemetry cannot claim isolation"
+            )
     if completed or blocked or failed or pending:
         return
     if require_terminal:
@@ -222,7 +426,7 @@ class SupraProjectResult(BaseModel):
     posture: dict[str, Any]
 
     @model_validator(mode="after")
-    def reject_contradictory_completion(self) -> "SupraProjectResult":
+    def reject_contradictory_completion(self) -> SupraProjectResult:
         _check_outcome_channels(
             status=self.status,
             completion_status=self.completion_status,
@@ -231,6 +435,14 @@ class SupraProjectResult(BaseModel):
             verification_status=self.verification_status,
             secure_sandbox_status=self.secure_sandbox_status,
             require_terminal=True,
+            posture=self.posture, project_id=self.project_id,
+            status_scope=self.status_scope if "status_scope" in self.model_fields_set else None,
+            verification_scope=getattr(self, "verification_scope", None),
+            scientific_status=(
+                self.scientific_status if "scientific_status" in self.model_fields_set else None
+            ),
+            planning_receipt_status=self.criba_planning_receipt_status,
+            mechanism_execution_status=self.criba_mechanism_execution_status,
         )
         return self
 
@@ -310,7 +522,7 @@ class SupraProjectPostureSnapshot(BaseModel):
     error_message: str | None = None
 
     @model_validator(mode="after")
-    def reject_contradictory_blocked_snapshot(self) -> "SupraProjectPostureSnapshot":
+    def reject_contradictory_blocked_snapshot(self) -> SupraProjectPostureSnapshot:
         if self.stage == "BLOCKED" and (
             self.final_output is not None or self.error_message is not None
         ):
@@ -369,7 +581,7 @@ class SupraProjectLookup(BaseModel):
     posture: SupraProjectPostureSnapshot
 
     @model_validator(mode="after")
-    def require_matching_project_identity(self) -> "SupraProjectLookup":
+    def require_matching_project_identity(self) -> SupraProjectLookup:
         if self.project_id != self.posture.project_id:
             raise ValueError("SUPRA lookup project_id does not match posture project_id")
         if self.stage != self.posture.stage:
@@ -385,6 +597,14 @@ class SupraProjectLookup(BaseModel):
             verification_status=self.verification_status,
             secure_sandbox_status=self.secure_sandbox_status,
             require_terminal=False,
+            posture=self.posture.model_dump(exclude_unset=True), project_id=self.project_id,
+            status_scope=self.status_scope if "status_scope" in self.model_fields_set else None,
+            verification_scope=getattr(self, "verification_scope", None),
+            scientific_status=(
+                self.scientific_status if "scientific_status" in self.model_fields_set else None
+            ),
+            planning_receipt_status=self.criba_planning_receipt_status,
+            mechanism_execution_status=self.criba_mechanism_execution_status,
         )
         # A memory-served posture whose durable copy is unverifiable is the
         # exact combination this field exists to make visible. It is not an
@@ -413,11 +633,17 @@ class SupraClient:
         }
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
+        url = httpx.URL(endpoint)
+        # Bundled/local HTTP must reach the same service that passed health,
+        # not a proxy inherited from the shell. Explicit remote services keep
+        # their existing proxy and TLS environment configuration.
+        local_http = url.scheme == "http" and url.host in {"127.0.0.1", "localhost", "::1"}
         self._client = httpx.Client(
             base_url=endpoint,
             timeout=self.config.timeout,
             headers=headers,
             transport=transport,
+            trust_env=not local_http,
         )
 
     @staticmethod
@@ -518,7 +744,9 @@ class SupraClient:
             try:
                 fingerprint = _dossier_payload_fingerprint(criba_dossier)
             except (TypeError, ValueError) as exc:
-                raise ValueError("CRIBA dossier must be canonical JSON without NaN/Infinity") from exc
+                raise ValueError(
+                    "CRIBA dossier must be canonical JSON without NaN/Infinity"
+                ) from exc
             payload["criba_dossier"] = criba_dossier
             payload["criba_integration_version"] = _CRIBA_SUPRA_ENVELOPE_VERSION
             payload["criba_payload_fingerprint"] = fingerprint
@@ -531,6 +759,12 @@ class SupraClient:
             "project execution",
         )
         assert isinstance(validated, SupraProjectResult)
+        if ((project_id is not None and validated.project_id != project_id)
+                or ("project_id" in validated.posture
+                    and validated.posture["project_id"] != validated.project_id)
+                or ("stage" in validated.posture
+                    and validated.posture["stage"] != validated.stage)):
+            raise SupraClientError("SUPRA project execution returned a different project or stage")
         if criba_dossier is not None:
             receipt = validated.posture.get("criba_dossier_receipt")
             expected = {
@@ -571,6 +805,29 @@ class SupraClient:
             "project lookup",
         )
         assert isinstance(validated, SupraProjectLookup)
+        if validated.project_id != project_id:
+            raise SupraClientError("SUPRA project lookup returned a different project")
+        return validated
+
+    def get_project_from_artifact(self, project_id: str) -> SupraProjectLookup:
+        """Request a durable read; never reinterpret a cache hit as disk evidence."""
+        response = self._client.get(
+            self._project_path(project_id), params={"artifact_only": "true"},
+        )
+        self._raise_for_response(response, "project artifact lookup")
+        payload = self._json_object(response, "project artifact lookup")
+        if payload.get("artifact_read_contract") != "supra-artifact-read/1":
+            raise SupraClientError("SUPRA did not acknowledge the durable read contract")
+        validated = self._validate_response(
+            SupraProjectLookup,
+            payload,
+            "project artifact lookup",
+        )
+        assert isinstance(validated, SupraProjectLookup)
+        if (validated.project_id != project_id
+                or validated.status_source != "PERSISTED_STATE"
+                or validated.persisted_artifact_status != "VERIFIED_FROM_ARTIFACT"):
+            raise SupraClientError("SUPRA did not return the requested durable project")
         return validated
 
     def list_projects(self, *, limit: int = 20) -> SupraProjectList:
@@ -586,7 +843,9 @@ class SupraClient:
         assert isinstance(validated, SupraProjectList)
         return validated
 
-    def mcp(self, method: str, *, params: dict[str, Any] | None = None, request_id: int = 1) -> dict[str, Any]:
+    def mcp(
+        self, method: str, *, params: dict[str, Any] | None = None, request_id: int = 1
+    ) -> dict[str, Any]:
         if not method:
             raise ValueError("MCP method cannot be empty")
         response = self._client.post(
@@ -613,7 +872,7 @@ class SupraClient:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> "SupraClient":
+    def __enter__(self) -> SupraClient:
         return self
 
     def __exit__(self, *_args: object) -> None:

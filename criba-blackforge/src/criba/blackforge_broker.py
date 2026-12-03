@@ -33,27 +33,36 @@ of `blackforge_broker` for the enforcement boundary.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sqlite3
+import sys
 import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Protocol
 
 from .blackforge_case import (
     Authorization,
     AuthorizationAxis,
     ExecutionAxis,
-    Plan,
-    PlanStep,
-    build_plan,
+    current_boot_epoch,
     digest_of,
 )
+from .blackforge_case import (
+    Plan as Plan,
+)
+from .blackforge_case import (
+    PlanStep as PlanStep,
+)
+from .blackforge_case import (
+    build_plan as build_plan,
+)
 
-BROKER_SCHEMA_VERSION = "blackforge-broker/1"
+BROKER_SCHEMA_VERSION = "blackforge-broker/2"
 
 # Operations the executor will accept. Free-form strings from a model are
 # rejected at the type boundary, not after they reach the lab.
@@ -191,47 +200,86 @@ class Journal:
     def path(self) -> Path:
         return self._path
 
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Coordinate writers/readers across processes; keep the sidecar inode."""
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        with lock_path.open("a+b") as lock:
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
     def append(self, kind: str, attempt_id: str, detail: Mapping[str, Any]) -> JournalEntry:
-        seq = self._count() + 1
-        entry = JournalEntry(
-            seq=seq,
-            at=datetime.now(timezone.utc).isoformat(),
-            kind=kind,
-            attempt_id=attempt_id,
-            detail=dict(detail),
-        )
-        line = json.dumps(entry.to_dict(), ensure_ascii=False)
-        with self._path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        return entry
+        with self._exclusive():
+            seq = self._count() + 1
+            entry = JournalEntry(
+                seq=seq,
+                at=datetime.now(timezone.utc).isoformat(),
+                kind=kind,
+                attempt_id=attempt_id,
+                detail=dict(detail),
+            )
+            line = json.dumps(entry.to_dict(), ensure_ascii=False, allow_nan=False)
+            with self._path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return entry
 
     def _count(self) -> int:
-        if not self._path.is_file():
-            return 0
-        with self._path.open("r", encoding="utf-8") as handle:
-            return sum(1 for line in handle if line.strip())
+        return len(self._read_entries())
 
-    def read_all(self) -> list[JournalEntry]:
+    def _read_entries(self) -> list[JournalEntry]:
         if not self._path.is_file():
             return []
         entries: list[JournalEntry] = []
-        with self._path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                raw = json.loads(line)
-                entries.append(
-                    JournalEntry(
-                        seq=int(raw["seq"]),
-                        at=str(raw["at"]),
-                        kind=str(raw["kind"]),
-                        attempt_id=str(raw["attempt_id"]),
-                        detail=dict(raw.get("detail") or {}),
-                    )
-                )
+        try:
+            with self._path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.endswith("\n"):
+                        raise ValueError("registro incompleto")
+                    if not line.strip():
+                        continue
+                    raw = json.loads(line)
+                    if (
+                        not isinstance(raw, dict)
+                        or type(raw.get("seq")) is not int
+                        or raw["seq"] != len(entries) + 1
+                        or not all(isinstance(raw.get(k), str)
+                                   for k in ("at", "kind", "attempt_id"))
+                        or not isinstance(raw.get("detail"), dict)
+                    ):
+                        raise ValueError("registro o secuencia inválidos")
+                    entries.append(JournalEntry(
+                        seq=raw["seq"], at=raw["at"], kind=raw["kind"],
+                        attempt_id=raw["attempt_id"], detail=raw["detail"],
+                    ))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PersistenceError("Diario no íntegro; requiere reconciliación.") from exc
         return entries
+
+    def read_all(self) -> list[JournalEntry]:
+        with self._exclusive():
+            return self._read_entries()
 
     def kinds_for(self, attempt_id: str) -> list[str]:
         return [e.kind for e in self.read_all() if e.attempt_id == attempt_id]
@@ -363,6 +411,7 @@ class Broker:
         with self._connect() as con:
             con.executescript(
                 """
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -381,6 +430,12 @@ class Broker:
                     limits_json TEXT NOT NULL,
                     state TEXT NOT NULL,
                     credential_ref TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS grant_bindings (
+                    grant_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    boot_epoch TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS attempts (
                     attempt_id TEXT PRIMARY KEY,
@@ -411,8 +466,16 @@ class Broker:
                 );
                 """
             )
+            row = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            if row is not None and row["value"] not in (
+                "blackforge-broker/1", BROKER_SCHEMA_VERSION
+            ):
+                raise PersistenceError("Versión de ledger no soportada.")
+            # Old grants have no binding: preserve them for inspection, never
+            # reconstruct authorization from an incomplete historical record.
             con.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', ?)",
+                "INSERT INTO meta(key, value) VALUES('schema', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (BROKER_SCHEMA_VERSION,),
             )
 
@@ -433,6 +496,16 @@ class Broker:
         vocabulary here would create a second source of truth for what was
         approved.
         """
+        if administratively_enabled and (
+            grant.state is not AuthorizationAxis.GRANTED
+            or not credential_ref.strip()
+            or credential_ref != grant.credential_ref
+            or grant.policy_version != self.policy.policy_version
+            or grant.boot_epoch != current_boot_epoch()
+            or not grant.case_id.strip()
+            or grant.revision < 1
+        ):
+            raise AuthorizationError("Autorización no vinculada al enrolamiento; cero despachos.")
         state = (
             AuthorizationAxis.GRANTED.value
             if administratively_enabled
@@ -441,13 +514,15 @@ class Broker:
         grant_id = grant.nonce
         actions = list(grant.approved_actions) or _actions_from_digest_shape(grant)
         with self._connect() as con:
-            con.execute(
+            con.execute("BEGIN IMMEDIATE")
+            inserted = con.execute(
                 """
-                INSERT OR REPLACE INTO grants(
+                INSERT INTO grants(
                     grant_id, approver_identity, plan_digest, actions_json,
                     targets_json, policy_version, issued_at, start_not_before,
                     max_duration_s, nonce, limits_json, state, credential_ref
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(grant_id) DO NOTHING
                 """,
                 (
                     grant_id,
@@ -465,7 +540,30 @@ class Broker:
                     credential_ref,
                 ),
             )
+            if inserted.rowcount != 1:
+                raise AuthorizationError("Nonce ya enrolado; no se reemplaza una autorización.")
+            con.execute(
+                "INSERT INTO grant_bindings(grant_id, case_id, revision, boot_epoch)"
+                " VALUES(?,?,?,?)",
+                (grant_id, grant.case_id, grant.revision, grant.boot_epoch),
+            )
         return str(state)
+
+    def _verify_binding(
+        self, con: sqlite3.Connection, grant_id: str, case_id: str,
+    ) -> None:
+        binding = con.execute(
+            "SELECT case_id, revision, boot_epoch FROM grant_bindings WHERE grant_id=?",
+            (grant_id,),
+        ).fetchone()
+        if (binding is None or binding["case_id"] != case_id
+                or binding["boot_epoch"] != current_boot_epoch()):
+            raise AuthorizationError("Caso o época no vinculados; cero despachos.")
+        revision = con.execute(
+            "SELECT MAX(revision) FROM case_revisions WHERE case_id=?", (case_id,),
+        ).fetchone()[0]
+        if revision is not None and revision != binding["revision"]:
+            raise AuthorizationError("Revisión distinta de la autorizada; cero despachos.")
 
     def enable_execution(self, *, actor: str, reason: str) -> None:
         """Widen the capability. Authenticated administrative operation only.
@@ -490,7 +588,11 @@ class Broker:
     def _has_credentialed_grant(self) -> bool:
         with self._connect() as con:
             row = con.execute(
-                "SELECT COUNT(*) AS n FROM grants WHERE credential_ref <> ''"
+                "SELECT COUNT(*) AS n FROM grants AS g JOIN grant_bindings AS b"
+                " ON g.grant_id=b.grant_id WHERE trim(g.credential_ref) <> ''"
+                " AND b.boot_epoch=? AND g.policy_version=? AND g.state IN (?,?)",
+                (current_boot_epoch(), self.policy.policy_version,
+                 AuthorizationAxis.GRANTED.value, AuthorizationAxis.CONSUMED.value),
             ).fetchone()
         return bool(row and row["n"])
 
@@ -526,6 +628,7 @@ class Broker:
                 raise AuthorizationError(
                     f"La autorización {grant_id} está en {grant['state']}; cero despachos."
                 )
+            self._verify_binding(con, grant_id, case_id)
             consumed = con.execute(
                 "SELECT attempt_id FROM consumptions WHERE nonce=?",
                 (grant["nonce"],),
@@ -619,7 +722,99 @@ class Broker:
         )
         return attempt
 
-    def dispatch(self, attempt: Attempt, *, executor: RestrictedExecutor | None = None) -> DispatchReceipt:
+    def _claim_dispatch(self, requested: Attempt) -> Attempt:
+        """Consume the durable RESERVED attempt exactly once before any effect.
+
+        The caller's mutable Attempt is not authority. A crash after this
+        claim is uncertain and cannot be retried, even across processes.
+        """
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT * FROM attempts WHERE attempt_id=?", (requested.attempt_id,),
+            ).fetchone()
+            if row is None or row["state"] != ExecutionAxis.RESERVED.value:
+                raise AuthorizationError("Intento sin reserva vigente; cero despachos.")
+            canonical = Attempt(
+                attempt_id=row["attempt_id"], case_id=row["case_id"],
+                plan_digest=row["plan_digest"], grant_id=row["grant_id"],
+                actions=tuple(json.loads(row["actions_json"])),
+                targets=tuple(json.loads(row["targets_json"])),
+                environment=row["environment"], limits=tuple(json.loads(row["limits_json"])),
+                state=ExecutionAxis.RESERVED, created_at=row["created_at"],
+            )
+            if any(getattr(requested, key) != getattr(canonical, key) for key in (
+                "case_id", "plan_digest", "grant_id", "actions", "targets", "environment", "limits",
+            )):
+                raise AuthorizationError("Intento distinto de la reserva durable; cero despachos.")
+            grant = con.execute(
+                "SELECT * FROM grants WHERE grant_id=?", (canonical.grant_id,),
+            ).fetchone()
+            if (grant is None or grant["state"] != AuthorizationAxis.CONSUMED.value
+                    or not grant["credential_ref"]
+                    or grant["policy_version"] != self.policy.policy_version
+                    or grant["plan_digest"] != canonical.plan_digest):
+                raise AuthorizationError("Autorización durable no vinculada; cero despachos.")
+            self._verify_binding(con, canonical.grant_id, canonical.case_id)
+            consumption = con.execute(
+                "SELECT attempt_id, grant_id FROM consumptions WHERE nonce=?", (grant["nonce"],),
+            ).fetchone()
+            if (consumption is None or consumption["attempt_id"] != canonical.attempt_id
+                    or consumption["grant_id"] != canonical.grant_id):
+                raise AuthorizationError("Consumo no vinculado; cero despachos.")
+            start = datetime.fromisoformat(grant["start_not_before"])
+            elapsed = (self._clock() - start).total_seconds()
+            if not 0 <= elapsed <= grant["max_duration_s"]:
+                raise AuthorizationError("Autorización fuera de vigencia; cero despachos.")
+            approved_actions = json.loads(grant["actions_json"])
+            approved_targets = json.loads(grant["targets_json"])
+            if (not canonical.actions or len(set(canonical.actions)) != len(canonical.actions)
+                    or not canonical.targets
+                    or any(action not in approved_actions for action in canonical.actions)
+                    or any(target not in approved_targets for target in canonical.targets)
+                    or any(
+                        _operation_spec(action, canonical.targets, index)["target"]
+                        not in canonical.targets
+                        for index, action in enumerate(canonical.actions)
+                    )):
+                raise AuthorizationError(
+                    "Acciones u objetivos fuera de aprobación; cero despachos."
+                )
+            # SQLite is the shared physical CAS. The fsynced journal follows
+            # before any effect; a journal failure leaves DISPATCHED uncertain.
+            updated = con.execute(
+                "UPDATE attempts SET state=? WHERE attempt_id=? AND state=?",
+                (
+                    ExecutionAxis.DISPATCHED.value, canonical.attempt_id,
+                    ExecutionAxis.RESERVED.value,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise AuthorizationError("Intento ya reclamado; cero despachos.")
+            con.commit()
+        except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            con.rollback()
+            raise PersistenceError("Reserva durable no verificable; cero despachos.") from exc
+        finally:
+            con.close()
+        reservations = [
+            entry for entry in self.journal.read_all()
+            if entry.attempt_id == canonical.attempt_id and entry.kind == "attempt_reserved"
+        ]
+        if len(reservations) != 1 or reservations[0].detail != {
+            "grant": canonical.grant_id,
+            "plan_digest": canonical.plan_digest,
+            "actions": list(canonical.actions),
+        }:
+            raise PersistenceError("Reserva no acreditada en el diario; cero despachos.")
+        self.journal.append("attempt_dispatch_claimed", canonical.attempt_id,
+                            {"grant": canonical.grant_id, "plan_digest": canonical.plan_digest})
+        return canonical
+
+    def dispatch(
+        self, attempt: Attempt, *, executor: RestrictedExecutor | None = None,
+    ) -> DispatchReceipt:
         """Execute a reserved attempt. The ONLY place an executor is reached."""
         if not self.policy.execution_enabled:
             raise CapabilityNotEnabled(
@@ -631,58 +826,101 @@ class Broker:
             raise CapabilityNotEnabled(
                 "No hay executor restringido disponible; cero despachos."
             )
-        available = set(runner.available_operations())
+        attempt = self._claim_dispatch(attempt)
         results: dict[str, Any] = {}
         artifacts: dict[str, str] = {}
         executed: list[str] = []
         try:
-            for index, action in enumerate(attempt.actions):
-                spec = _operation_spec(action, attempt.targets, index)
+            available = set(runner.available_operations())
+            specs = [_operation_spec(action, attempt.targets, index)
+                     for index, action in enumerate(attempt.actions)]
+            for spec in specs:
                 validate_operation(spec["kind"], spec["target"], spec["params"])
                 if spec["kind"] not in available:
                     raise PreconditionError(
                         f"El executor no ofrece {spec['kind']}; cero efectos adicionales."
                     )
-                outcome = runner.execute(spec["kind"], spec["target"], spec["params"])
-                results[action] = outcome
-                artifacts[action] = _artifact_digest(outcome)
-                executed.append(action)
-        except BrokerError:
-            self._mark(attempt.attempt_id, ExecutionAxis.FAILED, reason="operación rechazada")
+        except Exception:
+            self._mark(attempt.attempt_id, ExecutionAxis.FAILED, reason="preflight rechazado")
             raise
-        except Exception as exc:  # noqa: BLE001 - executor contract violation
-            # An effect may already have happened: do NOT claim failure cleanly
-            # and do NOT retry. Reconcile first.
+        try:
+            for action, spec in zip(attempt.actions, specs, strict=True):
+                outcome = runner.execute(spec["kind"], spec["target"], spec["params"])
+                # Freeze a strict JSON snapshot before hashing. Never return an
+                # alias owned by the executor or serialize nonfinite values.
+                snapshot = json.loads(json.dumps(outcome, ensure_ascii=False, allow_nan=False))
+                if not isinstance(snapshot, dict) or snapshot != outcome:
+                    raise ValueError("Resultado del executor no representable sin pérdida.")
+                results[action] = snapshot
+                artifacts[action] = _artifact_digest(snapshot)
+                executed.append(action)
+
+            receipt = DispatchReceipt(
+                attempt_id=attempt.attempt_id,
+                plan_digest=attempt.plan_digest,
+                grant_id=attempt.grant_id,
+                dispatched_actions=tuple(executed),
+                execution_state=ExecutionAxis.COMPLETED,
+                results=results,
+                artifact_digests=artifacts,
+            )
+            self._complete(receipt)
+        except Exception as exc:  # noqa: BLE001 - post-effect boundary
+            # This includes failures while serializing or committing the
+            # receipt, not just failures reported by the executor.
+            raise self._record_uncertainty(attempt, exc) from exc
+        return receipt
+
+    def _record_uncertainty(self, attempt: Attempt, exc: Exception) -> OutcomeUnknown:
+        message = (
+            f"El intento {attempt.attempt_id} pudo tener efecto y su resultado "
+            f"se perdió ({type(exc).__name__}); reconciliar antes de repetir."
+        )
+        try:
             self._mark(
                 attempt.attempt_id,
                 ExecutionAxis.OUTCOME_UNKNOWN,
-                reason=f"executor devolvio una excepcion: {type(exc).__name__}: {exc}",
+                reason=f"resultado o persistencia no acreditados: {type(exc).__name__}",
             )
-            raise OutcomeUnknown(
-                f"El intento {attempt.attempt_id} pudo tener efecto y su resultado "
-                f"se perdió ({type(exc).__name__}); reconciliar antes de repetir."
-            ) from exc
+        except Exception as persistence_exc:  # noqa: BLE001 - never mask uncertainty
+            # The prior durable DISPATCHED claim still blocks automatic replay
+            # if the outcome cannot be written. A completed commit, if any,
+            # is not overwritten by this error handler.
+            message += (
+                f" No se pudo registrar la incertidumbre: {type(persistence_exc).__name__}."
+            )
+        return OutcomeUnknown(message)
 
-        receipt = DispatchReceipt(
-            attempt_id=attempt.attempt_id,
-            plan_digest=attempt.plan_digest,
-            grant_id=attempt.grant_id,
-            dispatched_actions=tuple(executed),
-            execution_state=ExecutionAxis.COMPLETED,
-            results=results,
-            artifact_digests=artifacts,
-        )
-        self._mark(
-            attempt.attempt_id,
-            ExecutionAxis.COMPLETED,
-            receipt=receipt.to_dict(),
-        )
-        self.journal.append(
-            "attempt_completed",
-            attempt.attempt_id,
-            {"actions": executed, "artifact_digests": artifacts},
-        )
-        return receipt
+    def _complete(self, receipt: DispatchReceipt) -> None:
+        """Commit a receipt only after its journal preparation is durable.
+
+        SQLite is the completion authority. A prepared journal entry alone
+        is not completion evidence: a crash can still roll back the commit.
+        """
+        payload = receipt.to_dict()
+        serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            updated = con.execute(
+                "UPDATE attempts SET state=?, unknown_reason='', receipt_json=?"
+                " WHERE attempt_id=? AND state=?",
+                (ExecutionAxis.COMPLETED.value, serialized, receipt.attempt_id,
+                 ExecutionAxis.DISPATCHED.value),
+            )
+            if updated.rowcount != 1:
+                raise PersistenceError("Intento sin estado de despacho para completar.")
+            self.journal.append(
+                "attempt_completion_prepared",
+                receipt.attempt_id,
+                {"receipt_digest": digest_of(payload), "ledger_commit_required": True},
+            )
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        finally:
+            con.close()
 
     def _mark(
         self,
@@ -690,19 +928,15 @@ class Broker:
         state: ExecutionAxis,
         *,
         reason: str = "",
-        receipt: Mapping[str, Any] | None = None,
     ) -> None:
         with self._connect() as con:
-            con.execute(
-                "UPDATE attempts SET state=?, unknown_reason=?, receipt_json=?"
-                " WHERE attempt_id=?",
-                (
-                    state.value,
-                    reason,
-                    json.dumps(dict(receipt), ensure_ascii=False) if receipt else None,
-                    attempt_id,
-                ),
+            updated = con.execute(
+                "UPDATE attempts SET state=?, unknown_reason=?, receipt_json=NULL"
+                " WHERE attempt_id=? AND state=?",
+                (state.value, reason, attempt_id, ExecutionAxis.DISPATCHED.value),
             )
+            if updated.rowcount != 1:
+                raise PersistenceError("Estado del intento ya modificado; no se sobrescribe.")
         self.journal.append(
             "attempt_state_changed",
             attempt_id,
@@ -744,11 +978,21 @@ class Broker:
     def record_case_revision(self, case_id: str, revision: int, digest: str) -> None:
         """Revisions preserve evidence and pending uncertainty (invariant 4)."""
         with self._connect() as con:
-            con.execute(
-                "INSERT OR REPLACE INTO case_revisions"
-                "(case_id, revision, digest, recorded_at) VALUES(?,?,?,?)",
+            con.execute("BEGIN IMMEDIATE")
+            inserted = con.execute(
+                "INSERT INTO case_revisions"
+                "(case_id, revision, digest, recorded_at) VALUES(?,?,?,?)"
+                " ON CONFLICT(case_id, revision) DO NOTHING",
                 (case_id, revision, digest, datetime.now(timezone.utc).isoformat()),
             )
+            if inserted.rowcount != 1:
+                previous = con.execute(
+                    "SELECT digest FROM case_revisions WHERE case_id=? AND revision=?",
+                    (case_id, revision),
+                ).fetchone()
+                if previous is None or previous["digest"] != digest:
+                    raise AuthorizationError("Una revisión registrada no puede reescribirse.")
+                return
         self.journal.append(
             "case_revision_recorded", case_id, {"revision": revision, "digest": digest}
         )

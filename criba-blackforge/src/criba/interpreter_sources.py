@@ -36,7 +36,9 @@ class SourceCatalog:
 
 
 class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self, request: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str,
+    ) -> None:
         return None
 
 

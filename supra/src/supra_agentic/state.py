@@ -7,14 +7,19 @@ a durable external backend there.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +34,19 @@ from .models import (
     VerificationReport,
     candidate_execution_identity,
     current_authoritative_execution,
+    current_verification_pass,
+    delivery_hash_matches,
     is_sha256_version,
+    verification_binding_matches,
 )
 
 logger = logging.getLogger("supra_agentic.state")
 
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class StaleProjectSnapshotError(ValueError):
+    """A producer tried to commit against a superseded project snapshot."""
 
 
 class DuplicateProjectError(ValueError):
@@ -104,15 +116,127 @@ def _get_storage_configuration(
     return Path.home() / ".supra" / "projects", "LOCAL_FILESYSTEM"
 
 
+@contextmanager
+def _project_creation_lock(directory: Path) -> Iterator[None]:
+    """Serialize publication among cooperating local processes.
+
+    Keep the F49 sidecar stable (never unlink it). F55 holds this same lock
+    across the durable comparison and replacement. This is not a distributed
+    lock and does not protect against writers that ignore the protocol.
+    """
+    with (directory / ".project-create.lock").open("a+b") as stream:
+        if sys.platform == "win32":
+            import msvcrt
+
+            # Byte-range locks may extend beyond EOF; no pre-lock write.
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _decode_project(raw: bytes, project_id: str) -> ProjectPosture:
+    """One strict decoder for cold reads, strict reads and cache diagnostics."""
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise json.JSONDecodeError("duplicate project key", "", 0)
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> Any:
+        raise json.JSONDecodeError("nonfinite project value", "", 0)
+
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not float("-inf") < number < float("inf"):
+            reject_constant(value)
+        return number
+
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs,
+                      parse_constant=reject_constant, parse_float=finite_float)
+    posture = ProjectPosture.model_validate(data)
+    if posture.project_id != project_id:
+        raise ProjectStateLoadError(project_id, "ProjectIdentityMismatch")
+    return posture
+
+
 class ProjectStateManager:
     """Manage project lifecycles with locked filesystem persistence."""
 
     def __init__(self, storage_dir: Path | str | None = None) -> None:
         self._lock = threading.RLock()
         self._projects: dict[str, ProjectPosture] = {}
+        # Raw bytes observed when loading/committing, NOT the normalized model
+        # or a later GET. None digest is reserved exclusively for creation.
+        self._write_bases: dict[str, tuple[Path, str | None]] = {}
+        self._write_lock_directory: Path | None = None
         self._last_list_load_errors: list[dict[str, str]] = []
         self.storage_dir, self.storage_mode = _get_storage_configuration(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """Use the same lock order (manager, filesystem) for every publication.
+
+        Creation retains the lock even before the first persist, and nested
+        persistence on that manager must not reacquire the OS byte-range lock.
+        """
+        with self._lock:
+            directory = self.storage_dir.resolve()
+            if self._write_lock_directory is not None:
+                if directory != self._write_lock_directory:
+                    raise StaleProjectSnapshotError("project storage changed during publication")
+                yield
+                return
+            with _project_creation_lock(directory):
+                self._write_lock_directory = directory
+                try:
+                    yield
+                finally:
+                    self._write_lock_directory = None
+
+    def _project_path(self, project_id: str) -> Path:
+        return self.storage_dir.resolve() / f"{_validate_project_id(project_id)}.json"
+
+    def _assert_write_base(self, project_id: str) -> Path:
+        """Reject missing, foreign, modified or unobserved durable state.
+
+        The commit-time call is inside the shared filesystem lock. A separate
+        early check protects no-write replays and stale producer snapshots.
+        A conflict deliberately does not rebase or retry an obsolete intent.
+        """
+        target = self._project_path(project_id)
+        if self._write_lock_directory is not None and target.parent != self._write_lock_directory:
+            raise StaleProjectSnapshotError("project storage changed during publication")
+        base = self._write_bases.get(project_id)
+        if base is None or base[0] != target:
+            raise StaleProjectSnapshotError("project has no observed durable write base")
+        if base[1] is None:
+            if os.path.lexists(target):
+                raise DuplicateProjectError(f"project_id {project_id!r} already exists")
+            return target
+        try:
+            if target.is_symlink() or not target.is_file():
+                raise OSError("project artifact missing or not a regular file")
+            current_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise StaleProjectSnapshotError("durable project write base unavailable") from exc
+        if current_digest != base[1]:
+            raise StaleProjectSnapshotError("durable project changed before commit")
+        return target
 
     def create_project(
         self,
@@ -122,9 +246,14 @@ class ProjectStateManager:
         criba_dossier_receipt: dict[str, Any] | None = None,
     ) -> ProjectPosture:
         """Create a new project session in RECEIVED stage."""
-        with self._lock:
-            pid = _validate_project_id(project_id) if project_id is not None else f"proj-{uuid.uuid4().hex[:8]}"
-            if pid in self._projects or (self.storage_dir / f"{pid}.json").exists():
+        pid = (
+            _validate_project_id(project_id)
+            if project_id is not None else f"proj-{uuid.uuid4().hex[:8]}"
+        )
+        with self._write_transaction():
+            # A dangling symlink or other existing directory entry is not
+            # permission to overwrite an identity.
+            if pid in self._projects or os.path.lexists(self.storage_dir / f"{pid}.json"):
                 raise DuplicateProjectError(f"project_id {pid!r} already exists")
             now = time.time()
             posture = ProjectPosture(
@@ -144,6 +273,7 @@ class ProjectStateManager:
                 ],
             )
             self._projects[pid] = posture
+            self._write_bases[pid] = (self._project_path(pid), None)
             self._persist_transition_or_rollback(pid, None)
             return posture
 
@@ -157,10 +287,38 @@ class ProjectStateManager:
         posture, _source, _artifact, _error_kind = self.get_project_with_provenance(project_id)
         return posture
 
+    @staticmethod
+    def _snapshot_fingerprint(posture: ProjectPosture) -> str:
+        # Include the entire state (including checkpoint history) rather than
+        # just candidate ID/content or updated_at. Identical-content revisions
+        # and A -> B -> A are still distinct transitions. Reject non-finite
+        # inputs rather than giving corrupted JSON a usable commit token.
+        raw = json.dumps(
+            posture.model_dump(), sort_keys=True, ensure_ascii=True, allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def get_project_snapshot(self, project_id: str) -> tuple[ProjectPosture, str]:
+        """Capture detached producer inputs and a same-manager commit token."""
+        with self._lock:
+            snapshot = self._get_required_project(project_id).model_copy(deep=True)
+            return snapshot, self._snapshot_fingerprint(snapshot)
+
+    def _require_snapshot(self, posture: ProjectPosture, expected_snapshot: str | None) -> None:
+        # None is retained for legacy direct in-process mutator callers.
+        # Production read/compute/write tools always supply their captured token.
+        if expected_snapshot is not None and (
+            expected_snapshot != self._snapshot_fingerprint(posture)
+        ):
+            raise StaleProjectSnapshotError("project snapshot changed before commit")
+
     def get_project_with_provenance(
-        self, project_id: str
+        self, project_id: str, *, artifact_only: bool = False
     ) -> tuple[ProjectPosture | None, str, str, str | None]:
         """Retrieve a project state and declare where it actually came from.
+
+        artifact_only reads the file without changing the live cache. A
+        divergent cached project cannot authenticate a fresh planning receipt.
 
         M3 decision on the limitation K1 declared: the in-process cache is
         sound, the label was not. A cache hit is a real, correct answer, but it
@@ -176,10 +334,10 @@ class ProjectStateManager:
         """
         with self._lock:
             _validate_project_id(project_id)
-            p_file = self.storage_dir / f"{project_id}.json"
+            p_file = self._project_path(project_id)
             cached = self._projects.get(project_id)
 
-            if cached is not None:
+            if cached is not None and not artifact_only:
                 artifact_status, error_kind = self._classify_artifact(p_file, cached)
                 return (
                     cached,
@@ -188,10 +346,14 @@ class ProjectStateManager:
                     error_kind,
                 )
 
-            if p_file.exists():
+            if os.path.lexists(p_file):
                 try:
-                    data = json.loads(p_file.read_text(encoding="utf-8"))
-                    posture = ProjectPosture.model_validate(data)
+                    if p_file.is_symlink() or not p_file.is_file():
+                        raise OSError("project artifact is not a regular file")
+                    raw = p_file.read_bytes()
+                    posture = _decode_project(raw, project_id)
+                except ProjectStateLoadError:
+                    raise
                 except Exception as exc:
                     error_type = type(exc).__name__
                     logger.error(
@@ -200,9 +362,36 @@ class ProjectStateManager:
                         error_type,
                     )
                     raise ProjectStateLoadError(project_id, error_type) from exc
-                self._projects[project_id] = posture
+                if artifact_only:
+                    if cached is not None and posture != cached:
+                        return None, PROVENANCE_ARTIFACT, ARTIFACT_DIVERGES, None
+                else:
+                    self._projects[project_id] = posture
+                    self._write_bases[project_id] = (p_file, hashlib.sha256(raw).hexdigest())
                 return posture, PROVENANCE_ARTIFACT, ARTIFACT_VERIFIED, None
             return None, PROVENANCE_ARTIFACT, ARTIFACT_MISSING, None
+
+    def get_project_for_durable_read(self, project_id: str) -> ProjectPosture | None:
+        """Require a real durable snapshot for replay and dossier export.
+
+        Missing cold IDs may be created. A cached ID with a missing artifact,
+        or a divergent cache, is instead a conflict; do not silently replay,
+        recreate, evict or adopt another process's write base. The ordinary
+        diagnostic GET remains available with its explicit provenance.
+        """
+        with self._lock:
+            posture, source, artifact, _error = self.get_project_with_provenance(
+                project_id, artifact_only=True
+            )
+            if artifact == ARTIFACT_MISSING and project_id not in self._projects:
+                return None
+            if (
+                posture is None
+                or source != PROVENANCE_ARTIFACT
+                or artifact != ARTIFACT_VERIFIED
+            ):
+                raise StaleProjectSnapshotError("durable project unavailable or divergent")
+            return posture
 
     def _classify_artifact(
         self, p_file: Path, cached: ProjectPosture
@@ -212,25 +401,16 @@ class ProjectStateManager:
         Never raises: this describes the duplicate of an answer already being
         served, and failing here would turn a healthy read into an error.
         """
-        if not p_file.exists():
+        if not os.path.lexists(p_file):
             return ARTIFACT_MISSING, None
         try:
-            raw = p_file.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except Exception as exc:  # noqa: BLE001 — any decode failure is UNVERIFIABLE
-            error_kind = _persisted_error_kind(type(exc).__name__)
-            logger.error(
-                "Cached project %s has an unreadable artifact (%s)",
-                cached.project_id,
-                type(exc).__name__,
-            )
-            return ARTIFACT_UNVERIFIABLE, error_kind
-        try:
-            on_disk = ProjectPosture.model_validate(data)
+            if p_file.is_symlink() or not p_file.is_file():
+                raise OSError("project artifact is not a regular file")
+            on_disk = _decode_project(p_file.read_bytes(), cached.project_id)
         except Exception as exc:  # noqa: BLE001 — invalid persisted model is not trusted
-            error_kind = _persisted_error_kind(type(exc).__name__)
+            error_kind = exc.kind if isinstance(exc, ProjectStateLoadError) else _persisted_error_kind(type(exc).__name__)
             logger.error(
-                "Cached project %s has an incompatible artifact (%s)",
+                "Cached project %s has an unreadable or incompatible artifact (%s)",
                 cached.project_id,
                 type(exc).__name__,
             )
@@ -240,6 +420,30 @@ class ProjectStateManager:
             None,
         )
 
+    @staticmethod
+    def _invalidate_candidate_authority(p: ProjectPosture) -> None:
+        """Revoke current accreditation without deleting execution history."""
+        if p.verification is not None:
+            p.verification_observation = p.verification.model_copy(deep=True)
+        p.verification = None
+        p.candidate_revision = f"revision-{uuid.uuid4().hex}"
+        # Keep generation monotonic. An old result must not reacquire authority
+        # if the same candidate ID/content is later selected again.
+        p.restricted_execution_attempt_id = None
+        for result in p.restricted_execution_results:
+            result.identity_bound = False
+        if p.final_output is not None:
+            output = dict(p.final_output)
+            output["workflow_status"] = "EVIDENCE_INVALIDATED"
+            output["verification_verdict"] = "NOT_EVALUATED"
+            output["restricted_execution_status"] = (
+                "UNBOUND" if p.restricted_execution_results else "NOT_RUN"
+            )
+            output["restricted_execution_identity_bound"] = False
+            output["derived_execution_state_revalidated"] = True
+            p.final_output = output
+        p.error_message = None
+
     def update_decomposition(
         self, project_id: str, decomp: StructuredDecomposition
     ) -> ProjectPosture:
@@ -247,7 +451,10 @@ class ProjectStateManager:
         with self._lock:
             p = self._get_required_project(project_id)
             before = p.model_copy(deep=True)
-            p.decomposition = decomp
+            p.decomposition = decomp.model_copy(deep=True)
+            p.candidates = []
+            p.selected_candidate = None
+            self._invalidate_candidate_authority(p)
             p.stage = TaskmasterStage.STRUCTURED
             p.updated_at = time.time()
             p.checkpoints.append(
@@ -262,20 +469,28 @@ class ProjectStateManager:
             return p
 
     def add_candidates(
-        self, project_id: str, candidates: list[StrategyCandidate], select_best: bool = True
+        self, project_id: str, candidates: list[StrategyCandidate], select_best: bool = True,
+        *, expected_snapshot: str | None = None,
     ) -> ProjectPosture:
         """Store strategy candidates and advance stage to STRATIFIED."""
         with self._lock:
             p = self._get_required_project(project_id)
+            self._require_snapshot(p, expected_snapshot)
             before = p.model_copy(deep=True)
             candidate_ids = [candidate.candidate_id for candidate in candidates]
             if len(set(candidate_ids)) != len(candidate_ids):
                 raise ValueError("duplicate candidate_id values are not allowed")
-            p.candidates = candidates
-            if select_best and candidates:
+            # The incoming collection is not a trusted selection authority.
+            # Copy before changing flags so a failed write cannot mutate callers.
+            p.candidates = [candidate.model_copy(deep=True) for candidate in candidates]
+            for candidate in p.candidates:
+                candidate.is_selected = False
+            p.selected_candidate = None
+            self._invalidate_candidate_authority(p)
+            if select_best and p.candidates:
                 # Select candidate with highest combined feasibility + divergence score
                 best = max(
-                    candidates, key=lambda c: c.feasibility_score * 0.6 + c.divergence_score * 0.4
+                    p.candidates, key=lambda c: c.feasibility_score * 0.6 + c.divergence_score * 0.4
                 )
                 best.is_selected = True
                 p.selected_candidate = best
@@ -291,21 +506,53 @@ class ProjectStateManager:
                 )
             )
             self._persist_transition_or_rollback(project_id, before)
-            return p
+            return p.model_copy(deep=True) if expected_snapshot is not None else p
 
-    def record_verification(self, project_id: str, report: VerificationReport) -> ProjectPosture:
+    def record_verification(
+        self, project_id: str, report: VerificationReport, *, expected_snapshot: str | None = None,
+    ) -> ProjectPosture:
         """Store verification report."""
         with self._lock:
             p = self._get_required_project(project_id)
+            self._require_snapshot(p, expected_snapshot)
             before = p.model_copy(deep=True)
+            report = report.model_copy(deep=True)
+            # Even legacy non-positive observations must be JSON-serializable
+            # without replacing non-finite numbers with null on persistence.
+            serialized_report = json.dumps(report.model_dump(), sort_keys=True, allow_nan=False)
             if (
                 report.verdict == "PASS"
-                and p.selected_candidate is not None
-                and report.candidate_id != p.selected_candidate.candidate_id
+                and (
+                    p.selected_candidate is None
+                    or report.candidate_id != p.selected_candidate.candidate_id
+                    or sum(
+                        candidate.candidate_id == p.selected_candidate.candidate_id
+                        for candidate in p.candidates
+                    ) != 1
+                    or p.selected_candidate not in p.candidates
+                )
             ):
                 raise ValueError("verification PASS must bind the persisted selected candidate")
+            # A newly evaluated report replaces the provenance of the earlier
+            # delivery, even if both verdicts are PASS. Do not leave the old
+            # completion/checksum current after changing its cited report.
+            bound_required = report.verification_binding is not None or report.verdict in {
+                "PASS", "CONDITIONAL_PASS",
+            }
+            if p.verification is not None and p.verification.report_id == report.report_id:
+                old = json.dumps(p.verification.model_dump(), sort_keys=True, allow_nan=False)
+                if old != serialized_report:
+                    raise ValueError("verification report_id conflict")
+                if bound_required and not verification_binding_matches(p, report):
+                    raise ValueError("verification binding does not match current candidate revision and report")
+                return p.model_copy(deep=True) if expected_snapshot is not None else p
+            if bound_required and not verification_binding_matches(p, report, next_generation=True):
+                raise ValueError("verification binding does not match next generation and current candidate revision")
+            if p.verification_generation >= MAX_SAFE_ATTEMPT_GENERATION:
+                raise ValueError("verification generation exhausted JavaScript-safe integer range")
+            p.verification_generation += 1
             p.verification = report
-            if report.verdict != "PASS" and p.stage is TaskmasterStage.COMPLETED:
+            if p.stage is TaskmasterStage.COMPLETED:
                 current_execution = current_authoritative_execution(p)
                 p.stage = (
                     TaskmasterStage.RESTRICTED_EXECUTION_VERIFIED
@@ -338,12 +585,15 @@ class ProjectStateManager:
                 )
             )
             self._persist_transition_or_rollback(project_id, before)
-            return p
+            return p.model_copy(deep=True) if expected_snapshot is not None else p
 
-    def issue_restricted_execution_attempt(self, project_id: str) -> tuple[str, int]:
+    def issue_restricted_execution_attempt(
+        self, project_id: str, *, expected_snapshot: str | None = None,
+    ) -> tuple[str, int]:
         """Persist causal authority before restricted execution starts."""
         with self._lock:
             p = self._get_required_project(project_id)
+            self._require_snapshot(p, expected_snapshot)
             before = p.model_copy(deep=True)
             if p.restricted_execution_generation >= MAX_SAFE_ATTEMPT_GENERATION:
                 raise ValueError(
@@ -351,6 +601,8 @@ class ProjectStateManager:
                 )
             p.restricted_execution_generation += 1
             p.restricted_execution_attempt_id = f"attempt-{uuid.uuid4().hex}"
+            for result in p.restricted_execution_results:
+                result.identity_bound = False
             if p.stage in {
                 TaskmasterStage.RESTRICTED_EXECUTION_VERIFIED,
                 TaskmasterStage.COMPLETED,
@@ -373,11 +625,12 @@ class ProjectStateManager:
             return p.restricted_execution_attempt_id, p.restricted_execution_generation
 
     def record_restricted_execution(
-        self, project_id: str, result: RestrictedExecutionResult
+        self, project_id: str, result: RestrictedExecutionResult, *, return_snapshot: bool = False,
     ) -> ProjectPosture:
         """Record trusted restricted execution without claiming process isolation."""
         with self._lock:
             p = self._get_required_project(project_id)
+            result = result.model_copy(deep=True)
             authoritative_attempt = bool(
                 result.attempt_id
                 and result.attempt_id == p.restricted_execution_attempt_id
@@ -421,7 +674,7 @@ class ProjectStateManager:
                     continue
                 semantic_existing = existing.model_dump(exclude={"timestamp", "identity_bound"})
                 if semantic_existing == semantic_result:
-                    return p
+                    return p.model_copy(deep=True) if return_snapshot else p
                 raise ValueError("execution_id conflict: same id has different semantic payload")
 
             # A server-issued attempt is a single causal execution slot. It may
@@ -444,7 +697,7 @@ class ProjectStateManager:
             if not authoritative_attempt:
                 p.updated_at = time.time()
                 self._persist_transition_or_rollback(project_id, before)
-                return p
+                return p.model_copy(deep=True) if return_snapshot else p
             if p.stage is not TaskmasterStage.FAILED:
                 if result.passed and identity_matches:
                     if p.stage is not TaskmasterStage.COMPLETED:
@@ -483,18 +736,16 @@ class ProjectStateManager:
                 )
             )
             self._persist_transition_or_rollback(project_id, before)
-            return p
+            return p.model_copy(deep=True) if return_snapshot else p
 
-    def complete_project(self, project_id: str, final_output: dict[str, Any]) -> ProjectPosture:
+    def complete_project(
+        self, project_id: str, final_output: dict[str, Any], *, expected_snapshot: str | None = None,
+    ) -> ProjectPosture:
         """Mark workflow completion without implying verification or scientific proof."""
         with self._lock:
             p = self._get_required_project(project_id)
-            verification_pass = bool(
-                p.verification
-                and p.verification.verdict == "PASS"
-                and p.selected_candidate is not None
-                and p.verification.candidate_id == p.selected_candidate.candidate_id
-            )
+            self._require_snapshot(p, expected_snapshot)
+            verification_pass = current_verification_pass(p)
             latest_execution = current_authoritative_execution(p)
             execution_pass = bool(
                 latest_execution and latest_execution.passed and latest_execution.identity_bound
@@ -503,8 +754,19 @@ class ProjectStateManager:
                 raise ValueError(
                     "completion gate requires verification PASS and latest bound restricted execution PASS"
                 )
+            delivery = deepcopy(final_output)
+            if "audit_sha256" in delivery:
+                if not delivery_hash_matches(delivery):
+                    raise ValueError("audit_sha256 does not match the submitted delivery")
+                # Persist the JSON wire representation, not Python-only aliases
+                # or tuple/list differences that would appear on restart.
+                delivery = json.loads(json.dumps(delivery, sort_keys=True, allow_nan=False))
+                if not delivery_hash_matches(delivery):
+                    raise ValueError("audit_sha256 does not match canonical JSON delivery")
             before = p.model_copy(deep=True)
-            p.final_output = final_output
+            p.final_output = delivery
+            p.final_output_original = None
+            p.capture_delivery_original()
             p.stage = TaskmasterStage.COMPLETED
             p.updated_at = time.time()
             verification_status = str(p.verification.verdict) if p.verification else "NOT_EVALUATED"
@@ -530,7 +792,7 @@ class ProjectStateManager:
                 )
             )
             self._persist_transition_or_rollback(project_id, before)
-            return p
+            return p.model_copy(deep=True) if expected_snapshot is not None else p
 
     def block_project(self, project_id: str, reason: str) -> ProjectPosture:
         """Persist an honest non-terminal outcome when completion gates are unmet."""
@@ -610,6 +872,14 @@ class ProjectStateManager:
                                 "kind": error_kind or "UNREADABLE",
                             }
                         )
+                    elif verdict == ARTIFACT_DIVERGES:
+                        load_errors.append(
+                            {
+                                "project_id": pid,
+                                "error": "PERSISTED_ARTIFACT_DIVERGES_FROM_CACHE",
+                                "kind": "DIVERGES_FROM_CACHE",
+                            }
+                        )
                     elif verdict == ARTIFACT_MISSING:
                         load_errors.append(
                             {
@@ -633,7 +903,7 @@ class ProjectStateManager:
             # glob, so it is checked explicitly instead of silently reported
             # as healthy.
             for pid in self._projects:
-                if (self.storage_dir / f"{pid}.json").exists():
+                if os.path.lexists(self._project_path(pid)):
                     continue
                 load_errors.append(
                     {
@@ -663,35 +933,65 @@ class ProjectStateManager:
         p = self.get_project(project_id)
         if not p:
             raise KeyError(f"Project '{project_id}' not found.")
+        self._assert_write_base(project_id)
         return p
 
     def _persist_project(self, project_id: str) -> None:
-        """Persist project to disk with proper error handling (B-6 fix)."""
+        """Compare and publish under a stable shared lock (local filesystem)."""
+        with self._write_transaction():
+            self._persist_locked(project_id)
+
+    def _persist_locked(self, project_id: str) -> None:
         p = self._projects.get(project_id)
-        if not p:
-            logger.error(f"Cannot persist non-existent project {project_id}")
-            return
+        if not p or p.project_id != project_id:
+            raise StaleProjectSnapshotError("project cache identity is missing or inconsistent")
+        p_file = self._assert_write_base(project_id)
         tmp_path: Path | None = None
         try:
-            p_file = self.storage_dir / f"{project_id}.json"
+            p.refresh_delivery_view()
             # The reader (`get_project`) decodes strictly as UTF-8, so the writer
             # must not defer to the host locale: text mode without an explicit
             # encoding emits the ANSI code page on Windows and any project with
             # a non-ASCII field becomes unreadable after restart. newline="\n"
             # additionally keeps the artifact byte-identical across hosts.
+            # Serialize to bytes once; the next CAS uses exactly what was
+            # published, with no reread that could accidentally adopt a rival.
+            # Do not add new on-disk fields to unsigned/absent deliveries.
+            # Old readers forbid unknown posture fields. A signed historical
+            # snapshot needs the new schema; rollback must preserve its data.
+            excluded = (
+                {"final_output_original", "final_output_integrity_status"}
+                if p.final_output_original is None else set()
+            )
+            if p.candidate_revision is None:
+                excluded.add("candidate_revision")
+            if p.verification_generation == 0:
+                excluded.add("verification_generation")
+            if p.verification_observation is None:
+                excluded.add("verification_observation")
+            # A bound report needs the new reader; legacy non-positive
+            # reports keep their existing wire shape where possible.
+            exclusion_map: dict[str, Any] = {key: True for key in excluded}
+            if p.verification is not None and p.verification.verification_binding is None:
+                exclusion_map["verification"] = {"verification_binding"}
+            payload = p.model_dump_json(indent=2, exclude=exclusion_map).encode("utf-8")
+            next_base = (p_file, hashlib.sha256(payload).hexdigest())
             with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="\n",
-                dir=self.storage_dir,
-                suffix=".tmp",
-                delete=False,
+                mode="wb", dir=p_file.parent, suffix=".tmp", delete=False,
             ) as tmp:
-                tmp.write(p.model_dump_json(indent=2))
+                # Record the path immediately; flush/fsync failures also clean up.
+                tmp_path = Path(tmp.name)
+                tmp.write(payload)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-                tmp_path = Path(tmp.name)
+            # Detect non-cooperating changes during staging where possible;
+            # this is not protection against arbitrary OS writers/ABA backups.
+            self._assert_write_base(project_id)
             tmp_path.replace(p_file)
+            self._write_bases[project_id] = next_base
+            tmp_path = None
+        except (StaleProjectSnapshotError, DuplicateProjectError):
+            raise
         except Exception as exc:
             error_type = type(exc).__name__
             logger.error(
@@ -704,7 +1004,10 @@ class ProjectStateManager:
             ) from exc
         finally:
             if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Unable to remove temporary project artifact")
 
     def _persist_transition_or_rollback(
         self, project_id: str, before: ProjectPosture | None
@@ -715,6 +1018,7 @@ class ProjectStateManager:
         except Exception:
             if before is None:
                 self._projects.pop(project_id, None)
+                self._write_bases.pop(project_id, None)
             else:
                 live = self._projects.get(project_id)
                 if live is None:

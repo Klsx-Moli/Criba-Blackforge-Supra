@@ -1716,19 +1716,18 @@ class ShadowWindow(QMainWindow):
         self.setWindowTitle(_t("shadow.title"))
         bind_callback(lambda: self.setWindowTitle(_t("shadow.title")))
         screen = QGuiApplication.primaryScreen()
-        available_width = screen.availableGeometry().width() if screen else 1680
-        # A Windows CI desktop may actually have only 1024px. Avoid a forced
-        # 1360px minimum that silently clips the only results panel.
-        self._compact_layout = (
-            os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-            and available_width < 1360
-        )
+        available = screen.availableGeometry() if screen else None
+        # Preserve a deterministic canvas for offscreen tests. A desktop window
+        # must fit the actual work area, including a taskbar or title decoration.
+        desktop = available is not None and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        width = available.width() if desktop else 1680
+        height = available.height() if desktop else 1050
+        self._compact_layout = desktop and (width < 1440 or height < 850)
         if self._compact_layout:
-            self.setMinimumSize(980, 650)
-            self.resize(1024, 700)
+            self.setMinimumSize(min(980, width), min(650, height))
         else:
-            self.setMinimumSize(1360, 768)
-            self.resize(1680, 1050)
+            self.setMinimumSize(min(1360, width), min(768, height))
+        self.resize(min(1680, width), min(1050, height))
         self.setStyleSheet(build_shadow_qss())
 
         # Campana de notificaciones: estado REAL de la sesión (la actividad de

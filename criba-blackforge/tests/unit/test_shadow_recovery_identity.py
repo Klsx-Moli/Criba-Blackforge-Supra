@@ -53,7 +53,9 @@ def _client(receipt: dict | None):
     return SimpleNamespace(
         config=SimpleNamespace(endpoint="http://unit.invalid"),
         health=lambda: SimpleNamespace(model_dump=lambda: {"status": "healthy"}),
-        list_projects=lambda **kwargs: SimpleNamespace(projects=[{"project_id": "remote-case"}]),
+        list_projects=lambda **kwargs: SimpleNamespace(
+            projects=[{"project_id": "remote-case"}], storage_errors=[],
+        ),
         get_project=lambda project_id: lookup,
     )
 

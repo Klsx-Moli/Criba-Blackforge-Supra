@@ -18,9 +18,12 @@ from verification.interpreter_cases import critica, propuesta
 def test_local_profile_controls_real_request_and_provenance(monkeypatch, tmp_path):
     config = tmp_path / "models.json"
     profile = ModelProfile(timeout=120, max_output_tokens=2600, temperature=0.35, reasoning="fast")
-    save_model_settings(ModelSettings(enabled=True, profiles=[profile]), config)
+    save_model_settings(ModelSettings(enabled=True, active_profile_id=profile.id, profiles=[profile]), config)
     monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(config))
     monkeypatch.setenv("CRIBA_EXTERNAL_MAX_TOKENS", "12345")
+    monkeypatch.setenv("CRIBA_EXTERNAL_CRITIQUE_MAX_TOKENS", "8192")
+    monkeypatch.setenv("CRIBA_EXTERNAL_CRITIQUE_TEMPERATURE", "0.99")
+    monkeypatch.setenv("CRIBA_EXTERNAL_CRITIQUE_TIMEOUT_S", "1")
     sent = transporte(monkeypatch, [respuesta(propuesta()), respuesta(critica())])
     local = oc.LocalLlamaInterpreter()
     local.gate_report = {"passed": True}  # Admission is covered independently.

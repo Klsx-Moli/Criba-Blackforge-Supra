@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import dossier_batch as journal
+from . import supra_dossier as sd
 from .integrations.supra_client import _dossier_payload_fingerprint
 
 MAX_PARTIAL_GETS = 64  # bounded recovery effort; never auto-sweep arbitrary batches
@@ -18,6 +19,18 @@ MAX_PARTIAL_GETS = 64  # bounded recovery effort; never auto-sweep arbitrary bat
 
 def _field(value: Any, name: str) -> Any:
     return value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
+
+
+def get_project_for_readback(client: Any, project_id: str) -> Any:
+    """Prefer explicit disk reads, preserving older injected GET-only adapters.
+
+    No retry or fallback after an explicit read fails. The caller must still
+    validate the returned provenance, receipt and original dossier identity.
+    """
+    artifact_get = getattr(client, "get_project_from_artifact", None)
+    if callable(artifact_get):
+        return artifact_get(project_id)
+    return client.get_project(project_id)
 
 
 def _origin_still_bound(client: Any, endpoint: str) -> bool:
@@ -98,7 +111,7 @@ def _local_batch_still_intact(
     A valid UNKNOWN intent is sufficient only to guard a *dry-run fresh GET*.
     It must never establish a historically recorded v2 confirmation.
     """
-    with journal.sd._historial_exclusive(directory):
+    with sd._historial_exclusive(directory):
         state = journal._state(journal._events(directory / journal.JOURNAL))
         batch = state.get(batch_id)
         expected_states = (
@@ -110,11 +123,11 @@ def _local_batch_still_intact(
                 or batch["endpoint"] != endpoint
                 or batch["intent"].get("fingerprint") != fingerprint):
             return False
-        history, ambiguous, _ = journal.sd._leer_historial(directory / "dossiers.jsonl")
+        history, ambiguous, _ = sd._leer_historial(directory / "dossiers.jsonl")
         return all(
             d["dossier_id"] not in ambiguous
             and d["dossier_id"] in history
-            and journal.sd._contexto(d) == journal.sd._contexto(history[d["dossier_id"]])
+            and sd._contexto(d) == sd._contexto(history[d["dossier_id"]])
             for d in batch["intent"]["dossiers"]
         )
 
@@ -156,8 +169,8 @@ def reconciliar_lote_por_get(
     Never call run_project/POST or retry missing projects. Existing legacy
     UNKNOWN journals without a known endpoint remain unknown without GET.
     """
-    directory = journal.sd._dossiers_dir(directory)
-    with journal.sd._historial_exclusive(directory):
+    directory = sd._dossiers_dir(directory)
+    with sd._historial_exclusive(directory):
         states = journal._state(journal._events(directory / journal.JOURNAL))
         batch = states.get(batch_id)
         if batch is None:
@@ -176,10 +189,10 @@ def reconciliar_lote_por_get(
                     "expected": len(dossiers)}
         endpoint = batch.get("endpoint")
         fingerprint = batch["intent"]["fingerprint"]
-        history, ambiguous, _ = journal.sd._leer_historial(directory / "dossiers.jsonl")
+        history, ambiguous, _ = sd._leer_historial(directory / "dossiers.jsonl")
         if any(d["dossier_id"] in ambiguous or
                d["dossier_id"] not in history or
-               journal.sd._contexto(d) != journal.sd._contexto(history[d["dossier_id"]])
+               sd._contexto(d) != sd._contexto(history[d["dossier_id"]])
                for d in dossiers):
             return {"batch_id": batch_id, "status": "UNKNOWN",
                     "reason": "LOCAL_HISTORY_MISMATCH", "checked": 0,
@@ -201,7 +214,9 @@ def reconciliar_lote_por_get(
                 "ENDPOINT_CHANGED_DURING_GET", len(verified), len(dossiers),
             )
         try:
-            lookup = client.get_project(_expected_project(dossier["dossier_id"]))
+            lookup = get_project_for_readback(
+                client, _expected_project(dossier["dossier_id"])
+            )
         except Exception:
             reason = (
                 "GET_FAILED" if _origin_still_bound(client, endpoint)
@@ -281,7 +296,7 @@ def inspeccionar_lote_parcial_por_get(
     not the complete-batch v2 marker. A crash may interrupt the sweep while
     preserving earlier positive rows. No POST or automatic remote retries.
     """
-    directory = journal.sd._dossiers_dir(directory)
+    directory = sd._dossiers_dir(directory)
 
     def refusal(reason: str, expected: int = 0) -> dict[str, Any]:
         return {
@@ -292,7 +307,7 @@ def inspeccionar_lote_parcial_por_get(
             "mechanism_execution": "NOT_EXECUTED",
         }
 
-    with journal.sd._historial_exclusive(directory):
+    with sd._historial_exclusive(directory):
         states = journal._state(journal._events(directory / journal.JOURNAL))
         batch = states.get(batch_id)
         if batch is None:
@@ -311,11 +326,11 @@ def inspeccionar_lote_parcial_por_get(
             return refusal("INTENT_LINEAGE_MISMATCH", len(original))
         endpoint = batch["endpoint"]
         fingerprint = batch["intent"]["fingerprint"]
-        history, ambiguous, _ = journal.sd._leer_historial(directory / "dossiers.jsonl")
+        history, ambiguous, _ = sd._leer_historial(directory / "dossiers.jsonl")
         if any(
             d["dossier_id"] in ambiguous
             or d["dossier_id"] not in history
-            or journal.sd._contexto(d) != journal.sd._contexto(history[d["dossier_id"]])
+            or sd._contexto(d) != sd._contexto(history[d["dossier_id"]])
             for d in original
         ):
             return refusal("LOCAL_HISTORY_MISMATCH", len(original))
@@ -331,7 +346,7 @@ def inspeccionar_lote_parcial_por_get(
             return refusal("ENDPOINT_CHANGED_DURING_GET", len(original))
         identity = dossier["dossier_id"]
         try:
-            lookup = client.get_project(_expected_project(identity))
+            lookup = get_project_for_readback(client, _expected_project(identity))
         except Exception:
             if not _origin_still_bound(client, endpoint):
                 return refusal("ENDPOINT_CHANGED_DURING_GET", len(original))
@@ -372,7 +387,7 @@ def inspeccionar_lote_parcial_por_get(
         return refusal("ENDPOINT_CHANGED_DURING_GET", len(original))
     # The journal or local originals can change during network I/O. Always
     # recheck after sweep; no freshness result survives a lineage change.
-    with journal.sd._historial_exclusive(directory):
+    with sd._historial_exclusive(directory):
         state = journal._state(journal._events(directory / journal.JOURNAL))
         current = state.get(batch_id)
         if (current is None or not current["committed"]
@@ -380,11 +395,11 @@ def inspeccionar_lote_parcial_por_get(
                 or current["endpoint"] != endpoint
                 or current["intent"]["fingerprint"] != fingerprint):
             return refusal("JOURNAL_CHANGED_DURING_GET", len(original))
-        history, ambiguous, _ = journal.sd._leer_historial(directory / "dossiers.jsonl")
+        history, ambiguous, _ = sd._leer_historial(directory / "dossiers.jsonl")
         if any(
             d["dossier_id"] in ambiguous
             or d["dossier_id"] not in history
-            or journal.sd._contexto(d) != journal.sd._contexto(history[d["dossier_id"]])
+            or sd._contexto(d) != sd._contexto(history[d["dossier_id"]])
             for d in current["intent"]["dossiers"]
         ):
             return refusal("LOCAL_HISTORY_CHANGED_DURING_GET", len(original))

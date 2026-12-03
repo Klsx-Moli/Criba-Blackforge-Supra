@@ -1,6 +1,7 @@
 """Diálogos de la pantalla principal (S2 captura, S7 historial, S10 teaser)."""
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -55,6 +56,55 @@ def ask_problem(win: Any) -> str | None:
     return text or None
 
 
+def is_blackforge_history(packet: dict[str, Any]) -> bool:
+    selected = packet.get("selected_current")
+    return packet.get("schema") == "blackforge_headless_packet" or (
+        isinstance(selected, dict) and selected.get("id") == "blackforge"
+    )
+
+
+def verify_blackforge_history(session: dict[str, Any]) -> None:
+    """Check archive identity, not authorization or scientific validity."""
+    packet = session["packet"]
+    if not isinstance(packet, dict) or not is_blackforge_history(packet):
+        raise ValueError("Formato histórico BLACKFORGE no reconocido.")
+    modern = packet.get("schema") == "blackforge_headless_packet"
+    ident = packet.get("session_id" if modern else "activation_id")
+    query = packet.get("query" if modern else "original_query")
+    ideas = packet.get("ideas")
+    if not isinstance(ident, str) or not ident or ident != session.get("id"):
+        raise ValueError("Identidad histórica BLACKFORGE contradictoria.")
+    if (not isinstance(query, str) or not query.strip()
+            or query != session.get("query")
+            or hashlib.sha256(query.encode("utf-8")).hexdigest() != session.get("query_hash")):
+        raise ValueError("Problema histórico BLACKFORGE contradictorio.")
+    if modern and (not isinstance(packet.get("status"), str)
+                   or not packet["status"].strip() or packet["status"] != session.get("status")):
+        raise ValueError("Estado histórico BLACKFORGE contradictorio.")
+    if not isinstance(ideas, list) or not all(isinstance(idea, dict) for idea in ideas):
+        raise ValueError("Colección histórica BLACKFORGE inválida.")
+
+
+def show_blackforge_history(win: Any, packet: dict[str, Any]) -> None:
+    """View the exact archived report; never generate or authorize work."""
+    dlg = QDialog(win)
+    dlg.setWindowTitle("BLACKFORGE · Informe histórico")
+    dlg.resize(840, 620)
+    lay = QVBoxLayout(dlg)
+    notice = QLabel("Solo lectura · Informe archivado. No se ha regenerado, "
+                    "validado científicamente ni autorizado ninguna ejecución.")
+    notice.setWordWrap(True)
+    lay.addWidget(notice)
+    report = QTextEdit()
+    report.setReadOnly(True)
+    report.setPlainText(json.dumps(packet, ensure_ascii=False, indent=2))
+    lay.addWidget(report, 1)
+    close = QPushButton("Cerrar")
+    close.clicked.connect(dlg.accept)
+    lay.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+    dlg.exec()
+
+
 def show_history(win: Any) -> dict[str, Any] | None:
     """S7: diálogo modal 80% con sesiones; devuelve sesión a cargar o None."""
     sessions = win.store.list_sessions(50)
@@ -107,6 +157,8 @@ def show_history(win: Any) -> dict[str, Any] | None:
                     from ..invention_lineage import verify_archived_invention
 
                     verify_archived_invention(session)
+                elif is_blackforge_history(packet) or session.get("current_id") == "blackforge":
+                    verify_blackforge_history(session)
             except (TypeError, ValueError) as exc:
                 QMessageBox.warning(
                     dlg, "Historial no verificable",

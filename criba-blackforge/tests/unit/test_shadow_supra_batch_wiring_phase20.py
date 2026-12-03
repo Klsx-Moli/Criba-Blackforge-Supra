@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from criba.ui import actions
-from test_shadow_supra_stale_callback_phase09 import harness, sheet, window
+from test_shadow_supra_stale_callback_phase09 import harness as harness, sheet, window
 
 
 def _queued_recovery(harness):

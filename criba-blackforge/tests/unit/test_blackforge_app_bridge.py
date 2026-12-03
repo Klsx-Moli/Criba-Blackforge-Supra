@@ -60,3 +60,37 @@ def test_development_launch_module_exists() -> None:
     module = importlib.import_module("criba.blackforge_gui")
 
     assert callable(module.run)
+
+
+def test_child_retains_venv_interpreter_symlink(tmp_path: Path) -> None:
+    real = tmp_path / "real-python"
+    real.write_bytes(b"placeholder")
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    entry = venv / "python"
+    try:
+        entry.symlink_to(real)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    spec = resolve_blackforge_launch(executable=str(entry), frozen=False)
+    assert spec.program == str(entry.absolute())
+
+
+def test_blackforge_main_passes_query_without_shell(monkeypatch) -> None:
+    from criba import blackforge_gui
+
+    received = []
+    monkeypatch.setattr(blackforge_gui, "run", lambda *, query: received.append(query) or 0)
+    query = 'contexto con espacios y "comillas"; sin shell'
+    assert blackforge_gui.main(["--query", query]) == 0
+    assert received == [query]
+
+
+def test_frozen_linux_launch_uses_native_sibling(tmp_path: Path) -> None:
+    shadow = tmp_path / "CribaShadow"
+    blackforge = tmp_path / "BLACKFORGE"
+    shadow.write_bytes(b"placeholder")
+    blackforge.write_bytes(b"placeholder")
+    spec = resolve_blackforge_launch(executable=str(shadow), frozen=True)
+    assert spec.program == str(blackforge.resolve())
+    assert spec.arguments == ()

@@ -59,6 +59,7 @@ def data_root() -> Path:
         if override
         else (Path(os.getenv("LOCALAPPDATA") or Path.home()) / "CRIBA-Blackforge")
     )
+    base = base.expanduser().absolute()
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -245,10 +246,20 @@ def health_ok(endpoint: str, timeout: float = 2.0) -> bool:
             return False
         url = f"{endpoint.rstrip('/')}/health"
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        # A local health check must not contact a redirected target or inherit
+        # a global proxy. Reject before any request to a second endpoint.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(request, timeout=timeout) as response:
             if response.status != 200 or response.geturl() != url:
                 return False
-            payload = json.load(response)
+            raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                return False
+            payload = json.loads(raw)
         return (
             isinstance(payload, dict)
             and payload.get("status") == "healthy"
@@ -457,6 +468,12 @@ def main() -> int:
     log_handle = None
     supra: SupraServer | None = None
     try:
+        os.environ["CRIBASHADOW_HOME"] = str(root)
+        # A relative explicit model config must keep its meaning in the child.
+        if os.environ.get("CRIBA_MODEL_CONFIG"):
+            os.environ["CRIBA_MODEL_CONFIG"] = str(
+                Path(os.environ["CRIBA_MODEL_CONFIG"]).expanduser().absolute()
+            )
         wire_import_paths()
         configure_frozen_gui_environment()
         _startup_trace(root, "paths:wired")

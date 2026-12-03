@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .json_guard import require_bounded_json_nesting
 from . import dossier_batch as batch
 from . import supra_dossier as sd
 
@@ -141,6 +142,7 @@ def _inspect_locked(directory: Path) -> dict[str, Any]:
     try:
         with dpath.open("rb") as stream:
             for line in stream:
+                require_bounded_json_nesting(line)
                 row = json.loads(
                     line, object_pairs_hook=batch._unique_pairs,
                     parse_constant=batch._bad_constant,
@@ -263,8 +265,10 @@ def verificar_snapshot_forense(out_dir: Path) -> dict[str, Any]:
         raise ValueError("forensic manifest exceeds inspection limit")
     try:
         with manifest_path.open("r", encoding="utf-8") as stream:
-            manifest = json.load(
-                stream, object_pairs_hook=batch._unique_pairs,
+            raw_manifest = stream.read()
+            require_bounded_json_nesting(raw_manifest)
+            manifest = json.loads(
+                raw_manifest, object_pairs_hook=batch._unique_pairs,
                 parse_constant=batch._bad_constant,
             )
     except (UnicodeDecodeError, ValueError, RecursionError, OverflowError) as exc:

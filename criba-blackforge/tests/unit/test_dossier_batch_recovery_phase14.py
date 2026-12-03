@@ -81,7 +81,8 @@ class FakeClient:
 def case(monkeypatch, tmp_path):
     dossiers = _dossiers()
     state = {
-        "intent": {"dossiers": deepcopy(dossiers)},
+        "intent": {"dossiers": deepcopy(dossiers), "run_id": "r1",
+                   "problema": "water", "fingerprint": journal._fingerprint(dossiers)},
         "committed": True, "remote": "UNKNOWN", "endpoint": ENDPOINT,
     }
     local = {d["dossier_id"]: deepcopy(d) for d in dossiers}

@@ -93,6 +93,37 @@ def test_hermes_catalog_requires_user_selection_and_no_free_claim(win, app):
     assert "provider/actual-model" in win.header.model_btn.text()
 
 
+@pytest.mark.parametrize("selection", ("source", "catalog_only", "cancelled_ollama"))
+def test_non_executable_selection_clears_previous_model_labels(win, monkeypatch, selection):
+    selector = win.topcards.interpreter_selector
+    previous = "fixture/previous-hermes"
+    selector.addItem(previous, ("openai_compatible", previous))
+    selector.setCurrentIndex(selector.count() - 1)
+    assert previous in win.header.model_btn.text()
+    assert previous in win.footer.model_block._title_label.text()
+
+    if selection == "source":
+        # Keep discovery pending; no HTTP request or worker execution.
+        monkeypatch.setattr(actions, "_start_worker", lambda *_args, **_kwargs: None)
+        index = selector.findData("source:opencode")
+        status = "consultando catálogo"
+    elif selection == "catalog_only":
+        selector.addItem("OpenCode · fixture", ("opencode_catalog", "fixture/catalog"))
+        index = selector.count() - 1
+        status = "NO EJECUTABLE"
+    else:
+        monkeypatch.setattr(actions, "_activate_ollama_choice", lambda *_args: False)
+        selector.addItem("Ollama · fixture", ("ollama_catalog", "fixture:local"))
+        index = selector.count() - 1
+        status = "No se activó"
+    assert index > 0
+    selector.setCurrentIndex(index)
+
+    assert status in win.topcards.interpreter_status.text()
+    assert "Cargar modelo" in win.header.model_btn.text()
+    assert "Cargar modelo" in win.footer.model_block._title_label.text()
+
+
 def test_late_catalog_cannot_override_changed_source(win):
     selector = win.topcards.interpreter_selector
     before = selector.count()

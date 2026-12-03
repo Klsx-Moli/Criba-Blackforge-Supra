@@ -417,7 +417,7 @@ class ForgeNavButton(QPushButton):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(22, 0, 16, 0)
         layout.setSpacing(18)
-        self.icon = LineIcon(kind, 29)
+        self._line_icon = LineIcon(kind, 29)
         self.label = QLabel(text.upper())
         self.label.setObjectName("bfNavLabel")
         nav_font = QFont("Segoe UI")
@@ -425,13 +425,13 @@ class ForgeNavButton(QPushButton):
         nav_font.setWeight(QFont.Weight.Normal)
         nav_font.setStretch(96)
         self.label.setFont(nav_font)
-        layout.addWidget(self.icon)
+        layout.addWidget(self._line_icon)
         layout.addWidget(self.label, 1)
         self.toggled.connect(self._sync_state)
         self._sync_state(False)
 
     def _sync_state(self, active: bool) -> None:
-        self.icon.set_active(active)
+        self._line_icon.set_active(active)
         color = "#FF6A00" if active else "#C8C9C8"
         self.label.setStyleSheet(f"color:{color}; background:transparent;")
 
@@ -451,7 +451,7 @@ class ModeCard(QPushButton):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 10, 8, 10)
         layout.setSpacing(7)
-        self.icon = LineIcon(icon, 38)
+        self._line_icon = LineIcon(icon, 38)
         self.title_label = QLabel(title)
         self.title_label.setObjectName("bfModeTitle")
         title_font = QFont("Segoe UI")
@@ -478,10 +478,10 @@ class ModeCard(QPushButton):
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding
         )
         self.description_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self._line_icon, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.title_label)
         layout.addWidget(self.description_label, 1)
-        self.toggled.connect(self.icon.set_active)
+        self.toggled.connect(self._line_icon.set_active)
 
 
 class HeroCanvas(QWidget):
@@ -1063,7 +1063,7 @@ class BlackforgeWindow(QMainWindow):
         elif key == "models":
             self._open_models()
         elif key == "history":
-            from .dialogs import show_history
+            from .dialogs import is_blackforge_history, show_blackforge_history, show_history
 
             loaded = show_history(self)
             if loaded:
@@ -1072,6 +1072,8 @@ class BlackforgeWindow(QMainWindow):
                     self.query_input.setText(packet["sheet"]["query"])
                     self._apply_generation_result({"invention_sheet": packet["sheet"],
                                                    "selected_index": packet["selected_index"]})
+                elif is_blackforge_history(packet):
+                    show_blackforge_history(self, packet)
                 else:
                     QMessageBox.information(
                         self,

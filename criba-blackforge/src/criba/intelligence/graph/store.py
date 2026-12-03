@@ -31,21 +31,11 @@ class KnowledgeGraphStore(Protocol):
     def close(self) -> None: ...
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
-
-
 def _unjson(value: str, default: Any) -> Any:
     try:
         return json.loads(value) if value else default
     except (TypeError, json.JSONDecodeError):
         return default
-
-
-def _merge_source_doc_ids(existing: str | None, incoming: Any) -> str:
-    existing_ids = _unjson(existing or "", [])
-    incoming_ids = incoming or []
-    return _json(sorted(set(existing_ids) | set(incoming_ids)))
 
 
 def _as_dict(value: EntityNode | RelationEdge | Mapping[str, Any]) -> dict[str, Any]:
@@ -66,57 +56,8 @@ class SQLiteKnowledgeGraphStore:
 
     def upsert_node(self, node: EntityNode | Mapping[str, Any]) -> None:
         payload = _as_dict(node)
-        entity_id = payload["entity_id"]
-        existing = self._conn.execute(
-            "SELECT source_doc_ids FROM intel_entities WHERE entity_id=?",
-            (entity_id,),
-        ).fetchone()
-        source_doc_ids = _merge_source_doc_ids(
-            existing["source_doc_ids"] if existing else None,
-            payload.get("source_doc_ids"),
-        )
-        self._conn.execute(
-            """
-            INSERT INTO intel_entities
-                (entity_id, label, node_type, properties, source_doc_ids)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(entity_id) DO UPDATE SET
-                label=excluded.label,
-                node_type=excluded.node_type,
-                properties=excluded.properties,
-                source_doc_ids=excluded.source_doc_ids
-            """,
-            (
-                entity_id,
-                payload.get("label", ""),
-                payload.get("node_type", ""),
-                _json(payload.get("properties") or {}),
-                source_doc_ids,
-            ),
-        )
-        for alias in payload.get("aliases") or []:
-            alias_data = dict(alias)
-            self._conn.execute(
-                """
-                INSERT INTO intel_entity_aliases (entity_id, alias, language, source_doc_id)
-                SELECT ?, ?, ?, ?
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM intel_entity_aliases
-                    WHERE entity_id=? AND alias=? AND language=? AND source_doc_id=?
-                )
-                """,
-                (
-                    entity_id,
-                    alias_data.get("alias", ""),
-                    alias_data.get("language", "en"),
-                    alias_data.get("source_doc_id", ""),
-                    entity_id,
-                    alias_data.get("alias", ""),
-                    alias_data.get("language", "en"),
-                    alias_data.get("source_doc_id", ""),
-                ),
-            )
-        self._conn.commit()
+        payload.setdefault("node_type", "")
+        self._storage.save_entity(payload)
 
     def get_node(self, entity_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
@@ -140,31 +81,7 @@ class SQLiteKnowledgeGraphStore:
         return node
 
     def upsert_edge(self, edge: RelationEdge | Mapping[str, Any]) -> None:
-        payload = _as_dict(edge)
-        src = payload["src"]
-        dst = payload["dst"]
-        relation = payload["relation"]
-        existing = self._conn.execute(
-            "SELECT relation_id, source_doc_ids FROM intel_relations "
-            "WHERE src=? AND dst=? AND relation=? ORDER BY relation_id LIMIT 1",
-            (src, dst, relation),
-        ).fetchone()
-        source_doc_ids = _merge_source_doc_ids(
-            existing["source_doc_ids"] if existing else None,
-            payload.get("source_doc_ids"),
-        )
-        if existing is None:
-            self._conn.execute(
-                "INSERT INTO intel_relations (src, dst, relation, weight, source_doc_ids) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (src, dst, relation, payload.get("weight", 1.0), source_doc_ids),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE intel_relations SET weight=?, source_doc_ids=? WHERE relation_id=?",
-                (payload.get("weight", 1.0), source_doc_ids, existing["relation_id"]),
-            )
-        self._conn.commit()
+        self._storage.save_relation(_as_dict(edge))
 
     def neighbors(self, entity_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +23,7 @@ from criba.dossier_batch_forensics import (
 )
 from criba.dossier_batch_recovery import _readback
 from test_dossier_batch_phase15_integration import (
-    ENDPOINT, lookup, prepared,
+    ENDPOINT, dossiers, lookup, prepared,
 )
 
 
@@ -536,7 +537,10 @@ def test_nonhashable_or_invalid_classification_fails_closed_no_typeerror(
     manifest_path.write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="forensic manifest schema invalid"):
+    expected_error = ("forensic manifest is malformed"
+                      if isinstance(bad, float) and not math.isfinite(bad)
+                      else "forensic manifest schema invalid")
+    with pytest.raises(ValueError, match=expected_error):
         verificar_snapshot_forense(out)
 
 

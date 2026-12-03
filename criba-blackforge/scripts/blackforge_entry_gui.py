@@ -1,4 +1,4 @@
 """PyInstaller entry point for the standalone BLACKFORGE desktop app."""
-from criba.blackforge_gui import run
+from criba.blackforge_gui import main
 
-raise SystemExit(run())
+raise SystemExit(main())

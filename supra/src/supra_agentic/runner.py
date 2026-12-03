@@ -8,9 +8,9 @@ import time
 from typing import Any
 
 from .agent import TaskmasterAgent, create_taskmaster_agent
-from .models import ProjectPosture
+from .models import ProjectPosture, current_verification_pass
 from .providers import AgentProvider, ProviderError
-from .state import state_manager
+from .state import StaleProjectSnapshotError, state_manager
 from .tools import (
     decompose_objective,
     record_checkpoint,
@@ -75,45 +75,15 @@ class TaskmasterRunner:
         criba_dossier_receipt: dict[str, Any] | None = None,
     ) -> ProjectPosture:
         """Execute the 5-stage autonomous cycle with dynamic self-correction loops."""
+        if type(allow_disruptive) is not bool:
+            raise ValueError("allow_disruptive must be a boolean")
         start_time = time.monotonic()
         clean_obj = objective.strip()
         if not clean_obj:
             raise ValueError("Objective cannot be empty.")
 
-        if use_model is None:
-            use_model = os.getenv("SUPRA_USE_MODEL", "false").strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        model_assistance: dict[str, Any] = {
-            "enabled": bool(use_model),
-            "provider": self.provider_name,
-        }
-        if use_model:
-            try:
-                response = self.generate(model_prompt or clean_obj)
-                model_assistance.update(
-                    {
-                        "status": "completed",
-                        "model": response.model,
-                        "text": response.text[:12000],
-                        "tool_calls": response.tool_calls,
-                    }
-                )
-            except ProviderError as exc:
-                # Model help is optional. Do not persist provider exception
-                # details into the project deliverable.
-                model_assistance.update(
-                    {
-                        "status": "unavailable",
-                        "error": "provider_assistance_unavailable",
-                        "error_type": type(exc).__name__,
-                    }
-                )
-
-        # Stage 1: Initialize Project (RECEIVED)
+        # Stage 1: Reserve the identity before any provider call.
+        # A duplicate or failed persistence must not consume model assistance.
         posture = state_manager.create_project(
             objective=clean_obj,
             project_id=project_id,
@@ -123,6 +93,39 @@ class TaskmasterRunner:
         logger.info(f"[{pid}] Starting Taskmaster Golden Path for: '{clean_obj[:60]}...'")
 
         try:
+            if use_model is None:
+                use_model = os.getenv("SUPRA_USE_MODEL", "false").strip().lower() in {
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                }
+            model_assistance: dict[str, Any] = {
+                "enabled": bool(use_model),
+                "provider": self.provider_name,
+            }
+            if use_model:
+                try:
+                    response = self.generate(model_prompt or clean_obj)
+                    model_assistance.update(
+                        {
+                            "status": "completed",
+                            "model": response.model,
+                            "text": response.text[:12000],
+                            "tool_calls": response.tool_calls,
+                        }
+                    )
+                except ProviderError as exc:
+                    # Model help is optional. Do not persist provider exception
+                    # details into the project deliverable.
+                    model_assistance.update(
+                        {
+                            "status": "unavailable",
+                            "error": "provider_assistance_unavailable",
+                            "error_type": type(exc).__name__,
+                        }
+                    )
+
             # Stage 2: Decompose (STRUCTURED)
             logger.info(f"[{pid}] Executing Tool 1: decompose_objective")
             decompose_objective(
@@ -152,7 +155,7 @@ class TaskmasterRunner:
             while (
                 not execution_res["restricted_execution_result"]["passed"]
                 or not execution_res["restricted_execution_result"]["identity_bound"]
-            ) and retries < max_retries:
+            ) and retries < max_retries and allow_disruptive:
                 retries += 1
                 err_log = execution_res["restricted_execution_result"]["output_log"]
                 logger.warning(
@@ -164,7 +167,7 @@ class TaskmasterRunner:
                 synthesize_strategy(
                     project_id=pid,
                     pathways_count=3,
-                    allow_disruptive=True,
+                    allow_disruptive=allow_disruptive,
                     error_feedback=err_log,
                 )
 
@@ -183,8 +186,12 @@ class TaskmasterRunner:
             elapsed = time.monotonic() - start_time
             current = state_manager.get_project(pid)
             assert current is not None
-            if current.verification is None or current.verification.verdict != "PASS":
-                verdict = current.verification.verdict if current.verification else "NOT_EVALUATED"
+            if not current_verification_pass(current):
+                verdict = (
+                    current.verification.verdict
+                    if current.verification and current.verification.verdict != "PASS"
+                    else "NOT_EVALUATED"
+                )
                 state_manager.block_project(
                     pid,
                     "Completion blocked: verification must be PASS; "
@@ -206,6 +213,10 @@ class TaskmasterRunner:
             )
             return final_posture
 
+        except StaleProjectSnapshotError:
+            # The rejected producer did not own the newer revision. Do not
+            # turn its conflict into a FAILED transition on that revision.
+            raise
         except Exception as exc:
             error_type = type(exc).__name__
             logger.error("[%s] Taskmaster execution failed (%s)", pid, error_type)

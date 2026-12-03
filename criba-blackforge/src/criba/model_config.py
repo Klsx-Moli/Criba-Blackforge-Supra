@@ -11,11 +11,18 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import tempfile
+import threading
+import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from .profile_paths import profile_root
 
 BackendKind = Literal["llama_cpp", "ollama"]
 ReasoningLevel = Literal["fast", "balanced", "deep"]
@@ -57,9 +64,8 @@ def model_config_path() -> Path:
 
     override = os.environ.get("CRIBA_MODEL_CONFIG")
     if override:
-        return Path(override).expanduser()
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "CRIBA-Blackforge"
-    return base / "models.json"
+        return Path(override).expanduser().absolute()
+    return profile_root() / "models.json"
 
 
 @dataclass
@@ -266,13 +272,97 @@ def load_model_settings(path: Path | None = None) -> ModelSettings:
         return default_model_settings()
 
 
-def save_model_settings(settings: ModelSettings, path: Path | None = None) -> Path:
-    """Atomically replace settings using a UNIQUE per-writer temporary file.
+class ModelSettingsConflictError(OSError):
+    """The file no longer matches the snapshot approved by the caller."""
 
-    This prevents two desktop processes from clobbering the same .tmp path.
-    It does NOT provide compare-and-swap or prevent a later valid writer from
-    replacing a newer version: cross-process edit conflicts remain unresolved.
+
+class _UnconditionalWrite:
+    pass
+
+
+_UNCONDITIONAL_WRITE = _UnconditionalWrite()
+_SETTINGS_PUBLISH_LOCK = threading.Lock()
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16)
+
+
+@contextmanager
+def _settings_publish_lock(target: Path) -> Iterator[None]:
+    """Stable local sidecar; never unlink it while any writer can use it."""
+    sidecar = target.with_name(f".{target.name}.lock")
+    with _SETTINGS_PUBLISH_LOCK:
+        if sidecar.is_symlink():
+            raise OSError("model settings lock is a symlink")
+        with sidecar.open("a+b") as stream:
+            if sys.platform == "win32":
+                import msvcrt
+
+                # Byte-range locks may extend beyond EOF, including new files.
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _check_settings_base(target: Path, expected_bytes: bytes | None | _UnconditionalWrite) -> None:
+    if target.is_symlink():
+        raise OSError("model settings destination changed to symlink")
+    if expected_bytes is _UNCONDITIONAL_WRITE:
+        return
+    try:
+        with target.open("rb") as stream:
+            current = stream.read(1_048_577)
+        if len(current) > 1_048_576:
+            raise ModelSettingsConflictError("La configuración cambió o excede 1 MiB.")
+    except FileNotFoundError:
+        current = None
+    if target.is_symlink() or current != expected_bytes:
+        raise ModelSettingsConflictError("La configuración cambió; vuelve a abrir el editor.")
+
+
+def _publish_settings(temporary: Path, target: Path,
+                      expected_bytes: bytes | None | _UnconditionalWrite) -> None:
+    with _settings_publish_lock(target):
+        for delay in (*_REPLACE_RETRY_DELAYS, None):
+            # Recheck on retries too; never turn a stale approval into a retry
+            # of the newly observed file. Noncooperating writers are outside
+            # the lock protocol and may still race after this comparison.
+            _check_settings_base(target, expected_bytes)
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError as exc:
+                # Windows sharing/access/lock errors may be transient. Do not
+                # retry other errors, remove the target, or weaken atomicity.
+                if delay is None or getattr(exc, "winerror", None) not in {5, 32, 33}:
+                    raise
+                time.sleep(delay)
+
+
+def save_model_settings(
+    settings: ModelSettings, path: Path | None = None, *,
+    expected_bytes: bytes | None | _UnconditionalWrite = _UNCONDITIONAL_WRITE,
+) -> Path:
+    """Publish a unique staged file under the shared local writer lock.
+
+    UI callers must supply the exact approved snapshot (None means absent).
+    Omitted expected_bytes retains explicit last-writer-wins compatibility
+    for existing direct callers. This is not a distributed lock, and byte
+    equality cannot detect an external A -> B -> A restore of identical bytes.
     """
+    if (expected_bytes is not _UNCONDITIONAL_WRITE and expected_bytes is not None
+            and not isinstance(expected_bytes, bytes)):
+        raise TypeError("expected_bytes must be bytes or None")
     target = path or model_config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     # Do not silently replace a symlink which might point to another model
@@ -293,9 +383,7 @@ def save_model_settings(settings: ModelSettings, path: Path | None = None) -> Pa
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        if target.is_symlink():
-            raise OSError("model settings destination changed to symlink")
-        os.replace(temporary, target)
+        _publish_settings(temporary, target, expected_bytes)
     finally:
         # Do not remove another writer's temp, only our own. After replace,
         # this path no longer exists. Preserve the previous target on failure.

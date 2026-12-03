@@ -430,7 +430,11 @@ class ShadowActionContext:
         """Lanzamiento REAL vía el bridge existente (criba.ui.app_bridge),
         mismo contrato que CribaMainWindow.show_blackforge_page. No modifica
         el motor BLACKFORGE: sólo lo invoca como proceso hijo."""
-        del history_packet  # compatibilidad con on_historial
+        if history_packet is not None:
+            from criba.ui.dialogs import show_blackforge_history
+
+            show_blackforge_history(self.win, history_packet)
+            return
         if (self._bf_process is not None
                 and self._bf_process.state() != QProcess.ProcessState.NotRunning):
             self.win.hide()
@@ -438,20 +442,19 @@ class ShadowActionContext:
 
         from criba.ui.app_bridge import (
             BlackforgeLaunchError,
+            blackforge_arguments,
             resolve_blackforge_launch,
         )
 
         try:
             launch = resolve_blackforge_launch()
+            arguments = blackforge_arguments(launch, self.store.path, self.problem)
         except BlackforgeLaunchError as exc:
             QMessageBox.warning(self.win, "CRIBA · BLACKFORGE", str(exc))
             return
 
         process = QProcess(self.win)
         process.setProgram(launch.program)
-        arguments = list(launch.arguments)
-        if self.problem:
-            arguments.extend(("--query", self.problem[:20_000]))
         process.setArguments(arguments)
         if launch.arguments:
             process.setWorkingDirectory(

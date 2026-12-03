@@ -17,7 +17,7 @@ from criba import supra_dossier as sd
 from criba.dossier_batch_recovery import reconciliar_lote_por_get
 from criba.ui import actions
 from test_dossier_batch_phase15_integration import OnlyGet, dossiers, prepared
-from test_shadow_supra_stale_callback_phase09 import harness, window
+from test_shadow_supra_stale_callback_phase09 import harness as harness, window
 
 
 def old_sheet(*, entries=None):
@@ -193,11 +193,11 @@ def _zero_proposal_sheet():
 def test_real_shadow_button_enabled_for_journal_recovery_without_proposals(
     qapp, monkeypatch, tmp_path,
 ):
-    from criba.ui.main_window import CribaMainWindow
+    from shadow_window import ShadowWindow
 
     key, _ = prepared(tmp_path)
     monkeypatch.setattr(sd, "_dossiers_dir", lambda override=None: tmp_path)
-    win = CribaMainWindow(database=tmp_path / "shadow.sqlite")
+    win = ShadowWindow(database=str(tmp_path / "shadow.sqlite"))
     try:
         win.problem = "Synthetic recovery problem"
         actions._on_invented(win, _zero_proposal_sheet())
@@ -215,10 +215,10 @@ def test_real_shadow_button_enabled_for_journal_recovery_without_proposals(
 def test_real_shadow_button_disabled_for_new_sheet_without_any_proposals(
     qapp, monkeypatch, tmp_path,
 ):
-    from criba.ui.main_window import CribaMainWindow
+    from shadow_window import ShadowWindow
 
     monkeypatch.setattr(sd, "_dossiers_dir", lambda override=None: tmp_path)
-    win = CribaMainWindow(database=tmp_path / "shadow.sqlite")
+    win = ShadowWindow(database=str(tmp_path / "shadow.sqlite"))
     try:
         win.problem = "Synthetic recovery problem"
         actions._on_invented(win, _zero_proposal_sheet())
@@ -231,13 +231,13 @@ def test_real_shadow_button_disabled_for_new_sheet_without_any_proposals(
 def test_real_shadow_button_disabled_on_corrupt_original_journal(
     qapp, monkeypatch, tmp_path,
 ):
-    from criba.ui.main_window import CribaMainWindow
+    from shadow_window import ShadowWindow
 
     prepared(tmp_path)
     with (tmp_path / journal.JOURNAL).open("ab") as output:
         output.write(b'{"event":')
     monkeypatch.setattr(sd, "_dossiers_dir", lambda override=None: tmp_path)
-    win = CribaMainWindow(database=tmp_path / "shadow.sqlite")
+    win = ShadowWindow(database=str(tmp_path / "shadow.sqlite"))
     try:
         win.problem = "Synthetic recovery problem"
         actions._on_invented(win, _zero_proposal_sheet())

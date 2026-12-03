@@ -8,10 +8,10 @@ from __future__ import annotations
 import hashlib
 from copy import deepcopy
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TypeGuard
 
 
-def _exact(value: object) -> bool:
+def _exact(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 

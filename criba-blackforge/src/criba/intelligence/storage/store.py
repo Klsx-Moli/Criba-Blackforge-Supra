@@ -32,6 +32,16 @@ _CLAIM_COLUMNS = (
 )
 _CLAIM_JSON_COLUMNS = ("evidence_doc_ids", "fragment_ids", "technique_ids")
 
+_SIMPLE_COLUMNS = {
+    "intel_claims": _CLAIM_COLUMNS,
+    "intel_signals": ("signal_id", "kind", "topic", "strength", "direction",
+                      "evidence_doc_ids", "technique_ids", "extra"),
+    "intel_gaps": ("gap_id", "kind", "statement", "evidence_doc_ids",
+                   "technique_ids", "epistemic_state", "extra"),
+    "intel_hypotheses": ("hypothesis_id", "statement", "rationale", "epistemic_state",
+                         "gap_ids", "evidence_doc_ids", "technique_ids", "falsifiable"),
+}
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS intel_runs (
     run_id TEXT PRIMARY KEY,
@@ -233,6 +243,22 @@ def _unjs(s: str, default: Any = None) -> Any:
         return default
 
 
+def _graph_identity(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Missing or invalid graph identity: {field}")
+    return value
+
+
+def _merge_graph_sources(existing: str | None, incoming: Any) -> str:
+    previous = json.loads(existing) if existing is not None else []
+    for value in (previous, incoming):
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip() for item in value
+        ):
+            raise ValueError("Invalid graph source document IDs")
+    return _js(sorted(set(previous) | set(incoming)))
+
+
 class IntelligenceStore:
     """SQLite store for IIE artifacts. One file, isolated from legacy."""
 
@@ -241,19 +267,44 @@ class IntelligenceStore:
         self._lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self.migrate()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=30000")
+            self.migrate()
+            self._conn.execute("PRAGMA journal_mode=WAL")
+        except BaseException:
+            self._conn.close()
+            raise
 
     # -- schema / migrations (P02-T02) --------------------------------------
-    def migrate(self) -> int:
+    def _schema_version(self) -> int:
         current = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-        if current < 1:
-            self._conn.executescript(_SCHEMA)
-            self._conn.execute(f"PRAGMA user_version={DB_VERSION}")
-            self._conn.commit()
-        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if current > DB_VERSION:
+            raise RuntimeError(f"Unsupported intelligence schema: {current} > {DB_VERSION}")
+        return current
+
+    def migrate(self) -> int:
+        with self._lock:
+            current = self._schema_version()
+            if current == DB_VERSION:
+                return current
+            # executescript() implicitly commits a pending transaction. Execute
+            # complete statements instead, under one explicit writer lock.
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                current = self._schema_version()
+                if current < 1:
+                    statement = ""
+                    for line in _SCHEMA.splitlines(keepends=True):
+                        statement += line
+                        if sqlite3.complete_statement(statement):
+                            self._conn.execute(statement)
+                            statement = ""
+                    if statement.strip():
+                        raise ValueError("Incomplete intelligence schema migration")
+                    self._conn.execute(f"PRAGMA user_version={DB_VERSION}")
+            return self._schema_version()
 
     def close(self) -> None:
         self._conn.close()
@@ -503,13 +554,23 @@ class IntelligenceStore:
     def _upsert_simple(
         self, table: str, key: str, obj: dict[str, Any], json_cols: tuple[str, ...]
     ) -> None:
+        # Only known table/column identifiers may enter generated SQL. All
+        # values stay parameterized; missing or blank identities are rejected.
+        allowed = _SIMPLE_COLUMNS.get(table)
+        if allowed is None or key != allowed[0]:
+            raise ValueError("Unsupported intelligence archive table or identity")
+        identity = obj.get(key)
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError(f"Missing or invalid archive identity: {key}")
+        if not set(obj).issubset(allowed):
+            raise ValueError("Unknown intelligence archive fields")
         cols = list(obj.keys())
         vals = [_js(obj[c]) if c in json_cols else obj.get(c, "") for c in cols]
         placeholders = ",".join("?" * len(cols))
-        self._conn.execute(
-            f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({placeholders})", vals
-        )
-        self._conn.commit()
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({placeholders})", vals
+            )
 
     def save_claim(self, claim: dict[str, Any]) -> None:
         """Persist one claim without allowing contract extras into SQL."""
@@ -594,39 +655,88 @@ class IntelligenceStore:
         )
 
     # -- entities / relations ------------------------------------------------
-    def save_entity(self, entity: dict[str, Any]) -> None:
-        e = {
-            k: v
-            for k, v in entity.items()
-            if k in ("entity_id", "label", "node_type", "properties", "source_doc_ids")
-        }
-        self._upsert_simple("intel_entities", "entity_id", e, ("properties", "source_doc_ids"))
-        for a in entity.get("aliases", []):
+    def save_entity(self, payload: dict[str, Any]) -> None:
+        """Upsert entity and aliases atomically without deleting existing edges."""
+        entity_id = _graph_identity(payload.get("entity_id"), "entity_id")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = self._conn.execute(
+                "SELECT source_doc_ids FROM intel_entities WHERE entity_id=?",
+                (entity_id,),
+            ).fetchone()
+            source_doc_ids = _merge_graph_sources(
+                existing["source_doc_ids"] if existing else None,
+                payload.get("source_doc_ids", []),
+            )
             self._conn.execute(
-                "INSERT INTO intel_entity_aliases (entity_id, alias, language, source_doc_id) "
-                "VALUES (?,?,?,?)",
+                """
+                INSERT INTO intel_entities
+                    (entity_id, label, node_type, properties, source_doc_ids)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    label=excluded.label,
+                    node_type=excluded.node_type,
+                    properties=excluded.properties,
+                    source_doc_ids=excluded.source_doc_ids
+                """,
                 (
-                    entity["entity_id"],
-                    a.get("alias", ""),
-                    a.get("language", "en"),
-                    a.get("source_doc_id", ""),
+                    entity_id,
+                    payload.get("label", ""),
+                    payload.get("node_type", "Technology"),
+                    _js(payload.get("properties") or {}),
+                    source_doc_ids,
                 ),
             )
-        self._conn.commit()
+            for alias in payload.get("aliases") or []:
+                alias_data = dict(alias)
+                self._conn.execute(
+                    """
+                    INSERT INTO intel_entity_aliases (entity_id, alias, language, source_doc_id)
+                    SELECT ?, ?, ?, ?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM intel_entity_aliases
+                        WHERE entity_id=? AND alias=? AND language=? AND source_doc_id=?
+                    )
+                    """,
+                    (
+                        entity_id,
+                        alias_data.get("alias", ""),
+                        alias_data.get("language", "en"),
+                        alias_data.get("source_doc_id", ""),
+                        entity_id,
+                        alias_data.get("alias", ""),
+                        alias_data.get("language", "en"),
+                        alias_data.get("source_doc_id", ""),
+                    ),
+                )
 
-    def save_relation(self, rel: dict[str, Any]) -> None:
-        self._conn.execute(
-            "INSERT INTO intel_relations (src, dst, relation, weight, source_doc_ids) "
-            "VALUES (?,?,?,?,?)",
-            (
-                rel["src"],
-                rel["dst"],
-                rel["relation"],
-                rel.get("weight", 1.0),
-                _js(rel.get("source_doc_ids", [])),
-            ),
-        )
-        self._conn.commit()
+    def save_relation(self, payload: dict[str, Any]) -> None:
+        """Upsert one relation while preserving every recorded source."""
+        src = _graph_identity(payload.get("src"), "src")
+        dst = _graph_identity(payload.get("dst"), "dst")
+        relation = _graph_identity(payload.get("relation"), "relation")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = self._conn.execute(
+                "SELECT relation_id, source_doc_ids FROM intel_relations "
+                "WHERE src=? AND dst=? AND relation=? ORDER BY relation_id LIMIT 1",
+                (src, dst, relation),
+            ).fetchone()
+            source_doc_ids = _merge_graph_sources(
+                existing["source_doc_ids"] if existing else None,
+                payload.get("source_doc_ids", []),
+            )
+            if existing is None:
+                self._conn.execute(
+                    "INSERT INTO intel_relations (src, dst, relation, weight, source_doc_ids) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (src, dst, relation, payload.get("weight", 1.0), source_doc_ids),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE intel_relations SET weight=?, source_doc_ids=? WHERE relation_id=?",
+                    (payload.get("weight", 1.0), source_doc_ids, existing["relation_id"]),
+                )
 
     def neighbors(self, entity_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(

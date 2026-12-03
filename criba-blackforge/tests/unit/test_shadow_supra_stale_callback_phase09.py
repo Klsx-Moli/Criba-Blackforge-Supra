@@ -46,7 +46,7 @@ def harness(monkeypatch, tmp_path):
     errors = []
     monkeypatch.setattr(actions, "Worker", FakeWorker)
     monkeypatch.setattr(actions, "_start_worker", lambda win, worker: workers.append(worker))
-    monkeypatch.setattr(actions, "set_chip", lambda *args: None)
+    monkeypatch.setattr(actions, "set_chip", lambda chip, text, kind: chip.setText(text))
     monkeypatch.setattr(actions, "_activity", lambda *args: None)
     monkeypatch.setattr(actions, "show_error", lambda *args: errors.append(args))
     monkeypatch.setattr(

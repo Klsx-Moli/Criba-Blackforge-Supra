@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from copy import deepcopy
 from enum import Enum
 from typing import Any, Literal
 
@@ -135,6 +136,8 @@ class VerificationReport(BaseModel):
     rationale: str = ""
     evidence: list[dict[str, Any]] = Field(default_factory=list)
     timestamp: float = Field(default_factory=time.time)
+    # Versioned content commitment, not a signature or proof of evaluation.
+    verification_binding: dict[str, Any] | None = None
 
 
 class RestrictedExecutionResult(BaseModel):
@@ -212,6 +215,23 @@ class CheckpointRecord(BaseModel):
     evidence_summary: str
     actor: str = "agent:supra:provider"
     timestamp: float = Field(default_factory=time.time)
+
+
+def delivery_payload_bytes(payload: dict[str, Any]) -> bytes:
+    """The existing delivery hash format; exclude only the digest itself."""
+    content = {key: value for key, value in payload.items() if key != "audit_sha256"}
+    return json.dumps(content, sort_keys=True, allow_nan=False).encode("utf-8")
+
+
+def delivery_hash_matches(payload: dict[str, Any]) -> bool:
+    """Integrity of serialized content, never authenticity or scientific proof."""
+    digest = payload.get("audit_sha256")
+    if not isinstance(digest, str):
+        return False
+    try:
+        return digest == hashlib.sha256(delivery_payload_bytes(payload)).hexdigest()
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 class ProjectPosture(BaseModel):
@@ -300,6 +320,7 @@ class ProjectPosture(BaseModel):
         candidate under the current semantics. Cached/final-output execution
         labels are recomputed from that revalidated source state.
         """
+        self.capture_delivery_original()
         selected_matches = (
             [
                 candidate
@@ -324,6 +345,8 @@ class ProjectPosture(BaseModel):
             )
             or (
                 self.restricted_execution_generation > 0
+                # None is intentional revocation; it carries no authority.
+                and self.restricted_execution_attempt_id is not None
                 and not _is_canonical_attempt_id(self.restricted_execution_attempt_id)
             )
         )
@@ -350,6 +373,8 @@ class ProjectPosture(BaseModel):
                 and _is_canonical_attempt_id(result.attempt_id)
                 and isinstance(result.attempt_generation, int)
                 and result.attempt_generation >= 1
+                and result.attempt_id == self.restricted_execution_attempt_id
+                and result.attempt_generation == self.restricted_execution_generation
                 and expected is not None
                 and result.candidate_id == expected["candidate_id"]
                 and result.mechanism_version == expected["mechanism_version"]
@@ -417,31 +442,6 @@ class ProjectPosture(BaseModel):
         latest_authoritative_bound_pass = bool(
             latest_execution and latest_execution.passed and latest_execution.identity_bound
         )
-        current_attempt_issued = bool(
-            self.restricted_execution_generation >= 1
-            and _is_canonical_attempt_id(self.restricted_execution_attempt_id)
-        )
-        if self.final_output is not None:
-            output = dict(self.final_output)
-            output["restricted_execution_identity_bound"] = bool(
-                latest_execution and latest_execution.identity_bound
-            )
-            output["restricted_execution_status"] = (
-                "BOUND_PASS"
-                if latest_execution and latest_execution.passed and latest_execution.identity_bound
-                else "BOUND_FAIL"
-                if latest_execution and latest_execution.identity_bound
-                else "UNBOUND"
-                if latest_execution
-                else "PENDING"
-                if current_attempt_issued
-                else "UNBOUND"
-                if self.restricted_execution_results
-                else "NOT_RUN"
-            )
-            output["derived_execution_state_revalidated"] = True
-            self.final_output = output
-
         if (
             self.stage is TaskmasterStage.RESTRICTED_EXECUTION_VERIFIED
             and not latest_authoritative_bound_pass
@@ -460,50 +460,13 @@ class ProjectPosture(BaseModel):
                 )
             )
 
-        verification_pass = bool(
-            self.verification
-            and self.verification.verdict == "PASS"
-            and expected is not None
-            and self.selected_candidate is not None
-            and self.verification.candidate_id == self.selected_candidate.candidate_id
-        )
-        if self.stage is TaskmasterStage.BLOCKED:
-            # BLOCKED is an honest non-completed outcome. Persisted or legacy
-            # completion/error payloads must not survive reload and create a
-            # contradictory consumer-visible claim.
-            self.final_output = None
-            self.error_message = None
-
+        self.revalidate_verification()
+        verification_pass = current_verification_pass(self)
         if self.stage is TaskmasterStage.COMPLETED and not (
             verification_pass and latest_authoritative_bound_pass
         ):
-            self.stage = (
-                TaskmasterStage.RESTRICTED_EXECUTION_VERIFIED
-                if latest_authoritative_bound_pass
-                else TaskmasterStage.STRATIFIED
-                if self.selected_candidate is not None
-                else TaskmasterStage.STRUCTURED
-                if self.decomposition is not None
-                else TaskmasterStage.RECEIVED
-            )
-            if self.final_output is not None:
-                output = dict(self.final_output)
-                output["workflow_status"] = "EVIDENCE_INVALIDATED"
-                output["verification_verdict"] = (
-                    self.verification.verdict if self.verification else "NOT_EVALUATED"
-                )
-                self.final_output = output
-            self.checkpoints.append(
-                CheckpointRecord(
-                    stage=self.stage,
-                    title="Persisted completion invalidated",
-                    evidence_summary=(
-                        "COMPLETED was downgraded on load because current verification "
-                        "PASS and latest bound restricted execution PASS are both required."
-                    ),
-                    actor="system:migration_guard",
-                )
-            )
+            self.invalidate_completion(latest_authoritative_bound_pass)
+        self.refresh_delivery_view()
         return self
 
     project_id: str
@@ -515,7 +478,12 @@ class ProjectPosture(BaseModel):
     decomposition: StructuredDecomposition | None = None
     candidates: list[StrategyCandidate] = Field(default_factory=list)
     selected_candidate: StrategyCandidate | None = None
+    candidate_revision: str | None = None
+    verification_generation: int = Field(default=0, strict=True, ge=0, le=MAX_SAFE_ATTEMPT_GENERATION)
     verification: VerificationReport | None = None
+    # Last report whose current authority was revoked on load or revision.
+    # Preserve the observed record; never upgrade it to a fresh evaluation.
+    verification_observation: VerificationReport | None = None
     restricted_execution_results: list[RestrictedExecutionResult] = Field(default_factory=list)
     restricted_execution_generation: int = Field(
         default=0, strict=True, ge=0, le=MAX_SAFE_ATTEMPT_GENERATION
@@ -523,7 +491,135 @@ class ProjectPosture(BaseModel):
     restricted_execution_attempt_id: str | None = None
     checkpoints: list[CheckpointRecord] = Field(default_factory=list)
     final_output: dict[str, Any] | None = None
+    # Historical issued payload (or observed legacy digest-bearing payload).
+    # Its checksum is not authority for a later, derived delivery view.
+    final_output_original: dict[str, Any] | None = None
+    final_output_integrity_status: Literal[
+        "ABSENT", "UNSIGNED", "MATCHES_ORIGINAL", "VIEW_DIFFERS_FROM_ORIGINAL",
+        "ORIGINAL_HASH_MISMATCH",
+    ] = "ABSENT"
     error_message: str | None = None
+
+    def invalidate_completion(self, execution_pass: bool) -> None:
+        """Deterministic projection for identical persisted bytes, not a new event at each read."""
+        if self.stage is not TaskmasterStage.COMPLETED:
+            return
+        checkpoint_digest = _verification_digest({
+            "project_id": self.project_id,
+            "candidate_revision": self.candidate_revision,
+            "verification_generation": self.verification_generation,
+            "execution_generation": self.restricted_execution_generation,
+            "updated_at": self.updated_at,
+            "last_checkpoint": self.checkpoints[-1].checkpoint_id if self.checkpoints else None,
+        })
+        self.stage = (
+            TaskmasterStage.RESTRICTED_EXECUTION_VERIFIED if execution_pass
+            else TaskmasterStage.STRATIFIED if self.selected_candidate is not None
+            else TaskmasterStage.STRUCTURED if self.decomposition is not None
+            else TaskmasterStage.RECEIVED
+        )
+        self.checkpoints.append(CheckpointRecord(
+            checkpoint_id="migration-" + checkpoint_digest.removeprefix("sha256:")[:32],
+            timestamp=self.updated_at,
+            stage=self.stage,
+            title="Persisted completion invalidated",
+            evidence_summary=(
+                "COMPLETED requires current bound verification PASS and latest "
+                "bound restricted execution PASS. Historical observation retained separately."
+            ),
+            actor="system:migration_guard",
+        ))
+
+    def revalidate_verification(self) -> None:
+        """Retain unbound reports as observations, not current accreditation."""
+        report = self.verification
+        if report is not None and (
+            report.verification_binding is not None
+            or report.verdict in {"PASS", "CONDITIONAL_PASS"}
+        ) and not verification_binding_matches(self, report):
+            self.verification_observation = report.model_copy(deep=True)
+            self.verification = None
+
+    def capture_delivery_original(self) -> None:
+        """Preserve the observed digest-bearing payload before projection."""
+        if (
+            self.final_output_original is None
+            and self.final_output is not None
+            and "audit_sha256" in self.final_output
+        ):
+            self.final_output_original = deepcopy(self.final_output)
+
+    def refresh_delivery_view(self) -> None:
+        """Use one projection for the live writer and the persisted reader.
+
+        Never re-sign a historical delivery to make a derived view look valid.
+        A checksum mismatch is independent of workflow/scientific status.
+        """
+        self.capture_delivery_original()
+        self.revalidate_verification()
+        if self.stage is TaskmasterStage.COMPLETED and not current_verification_pass(self):
+            latest = current_authoritative_execution(self)
+            self.invalidate_completion(bool(latest and latest.passed and latest.identity_bound))
+        original = self.final_output_original
+        original_valid = original is not None and delivery_hash_matches(original)
+        if self.stage is TaskmasterStage.BLOCKED:
+            self.final_output = None
+            self.error_message = None
+        # Older programmatic callers also store opaque, unsigned documents.
+        # They have no delivery-status schema to project while completed.
+        # Preserve their exact content instead of fabricating a delivery hash.
+        if self.final_output is not None and (
+            original is not None
+            or self.stage is not TaskmasterStage.COMPLETED
+            or any(key in self.final_output for key in (
+                "workflow_status", "verification_verdict", "restricted_execution_status",
+                "restricted_execution_identity_bound", "derived_execution_state_revalidated",
+            ))
+        ):
+            output = dict(self.final_output)
+            # Reject a mismatching view BEFORE normalization can repair its
+            # altered fields. A removed checksum must never be resurrected.
+            view_valid = delivery_hash_matches(output)
+            latest = current_authoritative_execution(self)
+            bound = bool(latest and latest.identity_bound)
+            current_attempt_issued = bool(
+                self.restricted_execution_generation >= 1
+                and _is_canonical_attempt_id(self.restricted_execution_attempt_id)
+            )
+            output["restricted_execution_identity_bound"] = bound
+            output["restricted_execution_status"] = (
+                "BOUND_PASS" if latest and latest.passed and bound
+                else "BOUND_FAIL" if bound
+                else "UNBOUND" if latest
+                else "PENDING" if current_attempt_issued
+                else "UNBOUND" if self.restricted_execution_results
+                else "NOT_RUN"
+            )
+            output["derived_execution_state_revalidated"] = True
+            output["verification_verdict"] = (
+                self.verification.verdict if self.verification else "NOT_EVALUATED"
+            )
+            if self.stage is not TaskmasterStage.COMPLETED:
+                output["workflow_status"] = "EVIDENCE_INVALIDATED"
+            if not (
+                original_valid and original is not None and view_valid
+                and delivery_hash_matches(output)
+                and output.get("audit_sha256") == original.get("audit_sha256")
+                and delivery_payload_bytes(output) == delivery_payload_bytes(original)
+            ):
+                output.pop("audit_sha256", None)
+            self.final_output = output
+        if original is not None:
+            if not original_valid:
+                self.final_output_integrity_status = "ORIGINAL_HASH_MISMATCH"
+            elif self.final_output is not None and "audit_sha256" in self.final_output:
+                self.final_output_integrity_status = "MATCHES_ORIGINAL"
+            else:
+                self.final_output_integrity_status = "VIEW_DIFFERS_FROM_ORIGINAL"
+        else:
+            self.final_output_integrity_status = (
+                "UNSIGNED" if self.final_output is not None else "ABSENT"
+            )
 
     def current_authoritative_execution(self) -> RestrictedExecutionResult | None:
         """Return the unique current attempt result, or None when authority is ambiguous."""
@@ -564,6 +660,94 @@ class ProjectPosture(BaseModel):
         ):
             raise ValueError("CRIBA dossier receipt is incomplete")
         return receipt
+
+
+VERIFICATION_BINDING_VERSION = "supra-verification-binding/1"
+
+
+def _verification_digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _verification_context(posture: ProjectPosture, candidate_id: str) -> str:
+    matching = [c for c in posture.candidates if c.candidate_id == candidate_id]
+    if len(matching) != 1:
+        raise ValueError("verification requires a unique candidate")
+    revision = posture.candidate_revision
+    if revision is not None and not re.fullmatch(r"revision-[0-9a-f]{32}", revision):
+        raise ValueError("verification candidate revision is malformed")
+    return _verification_digest({
+        "version": VERIFICATION_BINDING_VERSION,
+        "project_id": posture.project_id,
+        "created_at": posture.created_at,
+        "objective": posture.objective,
+        "criba_dossier_receipt": posture.criba_dossier_receipt,
+        "candidate_revision": revision,
+        "decomposition": posture.decomposition.model_dump() if posture.decomposition else None,
+        "candidates": [c.model_dump() for c in posture.candidates],
+        "selected_candidate": posture.selected_candidate.model_dump() if posture.selected_candidate else None,
+        "candidate_id": candidate_id,
+    })
+
+
+def _expected_verification_binding(
+    posture: ProjectPosture, report: VerificationReport, generation: int,
+) -> dict[str, Any]:
+    if type(generation) is not int or not 1 <= generation <= MAX_SAFE_ATTEMPT_GENERATION:
+        raise ValueError("verification generation is outside the canonical range")
+    return {
+        "version": VERIFICATION_BINDING_VERSION,
+        "generation": generation,
+        "context_sha256": _verification_context(posture, report.candidate_id),
+        "report_sha256": _verification_digest({
+            "generation": generation,
+            "report": report.model_dump(exclude={"verification_binding"}),
+        }),
+    }
+
+
+def bind_verification_report(posture: ProjectPosture, report: VerificationReport) -> VerificationReport:
+    """Only the evaluator binds its freshly computed report to its captured snapshot.
+
+    The state writer validates, never constructs missing bindings. This is a
+    content/causal commitment, not authentication of arbitrary Python callers.
+    """
+    if report.verification_binding is not None:
+        raise ValueError("an existing verification report must not be rebound")
+    bound = report.model_copy(deep=True)
+    bound.verification_binding = _expected_verification_binding(
+        posture, report, posture.verification_generation + 1,
+    )
+    return bound
+
+
+def verification_binding_matches(
+    posture: ProjectPosture, report: VerificationReport, *, next_generation: bool = False,
+) -> bool:
+    binding = report.verification_binding
+    if not isinstance(binding, dict) or type(binding.get("generation")) is not int:
+        return False
+    if report.verdict in {"PASS", "CONDITIONAL_PASS"} and (
+        posture.selected_candidate is None
+        or report.candidate_id != posture.selected_candidate.candidate_id
+        or posture.selected_candidate not in posture.candidates
+    ):
+        return False
+    try:
+        if type(posture.verification_generation) is not int:
+            return False
+        expected = _expected_verification_binding(
+            posture, report, posture.verification_generation + int(next_generation),
+        )
+        return binding == expected
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def current_verification_pass(posture: ProjectPosture) -> bool:
+    report = posture.verification
+    return bool(report and report.verdict == "PASS" and verification_binding_matches(posture, report))
 
 
 def current_authoritative_execution(

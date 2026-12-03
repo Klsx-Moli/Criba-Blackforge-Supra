@@ -41,12 +41,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
+_PROCESS_EPOCH = uuid.uuid4().hex
 CASE_SCHEMA = "blackforge-defensive-case/1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -943,17 +946,15 @@ class DefensiveCase:
 
 
 def current_boot_epoch() -> str:
-    """Monotonic-ish identifier of this boot.
+    """Identify this process lifetime, or a trusted deployment's shared epoch.
 
-    A restarted process therefore refuses authorisations minted by the previous
-    one, which is what makes "restore state and present old permissions" fail.
+    A deployment that explicitly shares an epoch must rotate it at restart.
+    The default distinguishes independent processes, including forked children.
     """
-    import os
-
     raw = os.environ.get("BLACKFORGE_BOOT_EPOCH")
     if raw:
         return raw
-    return f"boot-{os.getppid()}"
+    return f"boot-{os.getpid()}-{_PROCESS_EPOCH}"
 
 
 def build_plan(

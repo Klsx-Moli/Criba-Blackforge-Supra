@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -106,12 +106,36 @@ def _terminate_process(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=2.0)
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Local model traffic must never follow a redirect."""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
 def _http_json(
     url: str,
     *,
     payload: Mapping[str, Any] | None = None,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or port is None
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("not a local HTTP URL")
+    except ValueError as exc:
+        raise ModelRuntimeError("URL del runtime local inválida.") from exc
     body = None
     method = "GET"
     headers = {"Accept": "application/json"}
@@ -121,7 +145,8 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     request = Request(url, data=body, headers=headers, method=method)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        with opener.open(request, timeout=timeout) as response:
             encoded = response.read(_MAX_HTTP_RESPONSE_BYTES + 1)
             if len(encoded) > _MAX_HTTP_RESPONSE_BYTES:
                 raise ModelRuntimeError(
@@ -138,6 +163,8 @@ def _http_json(
             detail = exc.read(4096).decode("utf-8", errors="replace").strip()
         except OSError:
             detail = ""
+        finally:
+            exc.close()
         suffix = f": {detail[:500]}" if detail else ""
         raise ModelRuntimeError(
             f"El runtime local rechazó {url} (HTTP {exc.code}){suffix}"
@@ -161,7 +188,11 @@ def _local_endpoint(profile: ModelProfile) -> tuple[str, str, int]:
     """Validate and return a loopback-only HTTP endpoint."""
 
     endpoint = profile.endpoint.strip().rstrip("/")
-    parsed = urlparse(endpoint)
+    try:
+        parsed = urlparse(endpoint)
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ModelRuntimeError("El endpoint local no es válido.") from exc
     if (
         parsed.scheme != "http"
         or parsed.hostname not in {"127.0.0.1", "localhost"}
@@ -175,10 +206,9 @@ def _local_endpoint(profile: ModelProfile) -> tuple[str, str, int]:
         raise ModelRuntimeError(
             "El runtime debe usar un endpoint HTTP local como http://127.0.0.1:8080."
         )
-    try:
-        port = int(parsed.port or (11434 if profile.backend == "ollama" else 8080))
-    except ValueError as exc:
-        raise ModelRuntimeError("El puerto del endpoint local no es válido.") from exc
+    port = explicit_port if explicit_port is not None else (
+        11434 if profile.backend == "ollama" else 8080
+    )
     if not 1 <= port <= 65535:
         raise ModelRuntimeError("El puerto del endpoint local no es válido.")
     hostname = str(parsed.hostname)

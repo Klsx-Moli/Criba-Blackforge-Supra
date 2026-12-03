@@ -34,6 +34,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .profile_paths import profile_root
+
 from .catalog import methods as catalog_methods
 from .intelligence.contracts import InventionCandidate, SourceQueryResult
 from .intelligence.evidence_context import fts_query, retrieve_evidence_context
@@ -69,8 +71,7 @@ def _pending_proposal(error: str) -> dict[str, Any]:
 
 
 def _ledger_dir() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    return base / "CRIBA-Blackforge" / "invention_ledger"
+    return profile_root() / "invention_ledger"
 
 
 def _offline_mode(offline: bool | None) -> bool:

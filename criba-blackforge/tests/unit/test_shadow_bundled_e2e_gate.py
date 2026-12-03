@@ -1,5 +1,8 @@
 """Contract: a Qt startup, stale artifact or synthetic proposal cannot pass M2/M3."""
 from copy import deepcopy
+import hashlib
+import struct
+import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -30,34 +33,45 @@ def test_deterministic_bundle_probe_does_not_call_the_cloud_generate_button(monk
 from scripts.verify_shadow_bundle_journey import summarize
 
 
-def _image():
-    return {"sampled_distinct_colors": 31, "bytes": 16000, "sha256": "a" * 64}
+def _image(path, payload):
+    path.write_bytes(payload)
+    return {"sampled_distinct_colors": 31, "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(), "width": 900, "height": 600}
 
 
-def _valid():
-    journey = {
-        "status": "BUNDLED_JOURNEY_PASS", "project_id": "astram2a1b2c3d4e5",
+def _valid(tmp_path):
+    # Genuine PNG bytes, solely a synthetic fixture for receipt validation.
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    width, height = 900, 600
+    row = bytes(i % 256 for i in range(width * 3))
+    raw = b"".join(b"\0" + bytes((value + y) % 256 for value in row) for y in range(height))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+    common = {
+        "project_id": "astram2a1b2c3d4e5",
         "http_get_status": 200, "artifact_exists": True,
         "receipt_execution_status": "NOT_EXECUTED",
         "receipt_scientific_status": "NOT_VALIDATED",
         "actual_exit_code": 0,
-        "image_initial": _image(), "image_generated": _image(),
-        "image_supra": _image(),
+        "status_in_viewport": True, "side_status_in_viewport": True,
+        "ui_status_visible": True, "supra_tab_visible": True,
+        "artifact_read_contract": "supra-artifact-read/1",
+        "provenance_source": "PERSISTED_STATE", "artifact_sha256": "b" * 64,
     }
-    restore = {
-        "status": "BUNDLED_RESTORE_PASS", "project_id": journey["project_id"],
-        "http_get_status": 200, "artifact_exists": True,
-        "receipt_execution_status": "NOT_EXECUTED",
-        "receipt_scientific_status": "NOT_VALIDATED",
-        "actual_exit_code": 0,
-        "image_initial": _image(), "image_restored": _image(),
-    }
+    journey = dict(common, status="BUNDLED_JOURNEY_PASS", mode="journey")
+    restore = dict(common, status="BUNDLED_RESTORE_PASS", mode="restore")
+    for phase, report, kinds in (("journey", journey, ("initial", "generated", "supra")),
+                                  ("restore", restore, ("initial", "restored"))):
+        for kind in kinds:
+            report[f"image_{kind}"] = _image(tmp_path / f"shadow-{phase}-{kind}.png", png)
     return journey, restore
 
 
-def test_two_process_bundle_journey_produces_only_technical_pass():
-    a, b = _valid()
-    verdict = summarize(a, b)
+def test_two_process_bundle_journey_produces_only_technical_pass(tmp_path):
+    a, b = _valid(tmp_path)
+    verdict = summarize(a, b, artifact_dir=tmp_path, artifact_sha256="b" * 64)
     assert verdict["status"] == "BUNDLED_E2E_PASS"
     assert verdict["desktop_human_visual_review"] == "NOT_VERIFIED"
     assert verdict["scientific_advantage"] == "NOT_ESTABLISHED"
@@ -69,8 +83,8 @@ def test_two_process_bundle_journey_produces_only_technical_pass():
     "no_disk", "execution_forged", "science_forged", "image_missing",
     "image_blank", "no_id", "first_crashed", "second_crashed"
 ])
-def test_mutation_cannot_make_bundle_gate_pass(mutation):
-    a, b = deepcopy(_valid())
+def test_mutation_cannot_make_bundle_gate_pass(mutation, tmp_path):
+    a, b = deepcopy(_valid(tmp_path))
     if mutation == "first_missing":
         a["status"] = "STARTUP_SMOKE_PASS"
     elif mutation == "second_missing":
@@ -95,7 +109,7 @@ def test_mutation_cannot_make_bundle_gate_pass(mutation):
         a["actual_exit_code"] = 3
     elif mutation == "second_crashed":
         b["actual_exit_code"] = 2
-    verdict = summarize(a, b)
+    verdict = summarize(a, b, artifact_dir=tmp_path, artifact_sha256="b" * 64)
     assert verdict["status"] == "BUNDLED_E2E_FAIL"
 
 

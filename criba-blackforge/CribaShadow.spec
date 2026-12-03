@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Spec de CribaShadow.exe — paquete LOCAL de prueba, no una release.
+"""Paquete conjunto Shadow + SUPRA integrado + BLACKFORGE independiente.
 
 Se entrega como carpeta con sus dependencias y recursos (onedir), que es lo
 que el encargo pide: no hace falta instalador ni un unico archivo, y no es un
@@ -93,8 +93,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # BLACKFORGE no es requisito de este paquete y su llave fisica tampoco.
-        # Se excluye su pantalla para que el ejecutable no dependa de ella.
+        # Shadow no depende de la interfaz BLACKFORGE; se construye aparte.
         "blackforge",
         "pytest",
         "_pytest",
@@ -105,6 +104,23 @@ a = Analysis(
     optimize=0,
 )
 
+# Independent executable, same onedir root. It does not import the Shadow
+# launcher or start SUPRA a second time. No hardware authorization is enabled.
+bf = Analysis(
+    [str(ROOT / "scripts" / "blackforge_entry_gui.py")],
+    pathex=[str(ROOT / "src")],
+    binaries=[],
+    datas=[(str(ROOT / "data"), "data"),
+           (str(ROOT / "imports" / "blackforge_v2"), "imports/blackforge_v2"),
+           (str(ROOT / "schemas"), "schemas")] + copy_metadata("criba"),
+    hiddenimports=["criba.blackforge_gui", "criba.ui.blackforge_window",
+                   "criba.ui.model_settings_dialog", "criba.blackforge_catalog",
+                   "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"],
+    hookspath=[], hooksconfig={}, runtime_hooks=[],
+    excludes=["pytest", "_pytest", "matplotlib", "tkinter"],
+    noarchive=False, optimize=0,
+)
+
 # Qt's Windows wheel uses the Windows ICU API. A tool on PATH (for example
 # Poppler) may supply another icuuc.dll with versioned exports; freezing that
 # DLL prevents QtCore from loading. Preserve Qt-owned ICU, reject foreign ICU
@@ -113,18 +129,19 @@ if os.name == "nt":
     qt_package = Path(get_package_paths("PySide6")[1]).resolve()
     foreign_icu_dirs = {
         Path(source).resolve().parent
-        for destination, source, _kind in a.binaries
+        for destination, source, _kind in a.binaries + bf.binaries
         if Path(destination).name.lower() == "icuuc.dll"
         and not Path(source).resolve().is_relative_to(qt_package)
     }
-    a.binaries = [
-        entry for entry in a.binaries
-        if not (
-            Path(entry[1]).resolve().parent in foreign_icu_dirs
-            and Path(entry[0]).name.lower().startswith("icu")
-            and Path(entry[0]).suffix.lower() == ".dll"
-        )
-    ]
+    for analysis in (a, bf):
+        analysis.binaries = [
+            entry for entry in analysis.binaries
+            if not (
+                Path(entry[1]).resolve().parent in foreign_icu_dirs
+                and Path(entry[0]).name.lower().startswith("icu")
+                and Path(entry[0]).suffix.lower() == ".dll"
+            )
+        ]
 
 pyz = PYZ(a.pure)
 
@@ -146,10 +163,41 @@ exe = EXE(
     entitlements_file=None,
 )
 
+bf_exe = EXE(
+    PYZ(bf.pure), bf.scripts, [], exclude_binaries=True,
+    name="BLACKFORGE", debug=False, strip=False, upx=False, console=False,
+    bootloader_ignore_signals=False, disable_windowed_traceback=False,
+)
+
+# Reject incompatible destination collisions before COLLECT can choose one.
+# Identical content at the same path is shared between the two executables.
+import hashlib
+
+
+def joint_toc(*groups):
+    files = {}
+    for group in groups:
+        for destination, source, kind in group:
+            key = os.path.normcase(destination)
+            previous = files.get(key)
+            if previous is not None:
+                _, old_source, old_kind = previous
+                if old_kind != kind:
+                    raise ValueError(f"Joint build TOC type conflict: {destination}")
+                if source != old_source:
+                    if (kind == "SYMLINK" or
+                            hashlib.sha256(Path(source).read_bytes()).digest() !=
+                            hashlib.sha256(Path(old_source).read_bytes()).digest()):
+                        raise ValueError(f"Joint build TOC collision: {destination}")
+                continue
+            files[key] = (destination, source, kind)
+    return list(files.values())
+
+
 coll = COLLECT(
     exe,
-    a.binaries,
-    a.datas,
+    bf_exe,
+    joint_toc(a.binaries, bf.binaries, a.datas, bf.datas),
     strip=False,
     upx=False,
     upx_exclude=[],

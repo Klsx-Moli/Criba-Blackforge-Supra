@@ -20,7 +20,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "criba"
-sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(SRC.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 
@@ -29,7 +29,7 @@ def _run(test_id: str) -> bool:
     import subprocess
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SRC)
+    env["PYTHONPATH"] = str(SRC.parent)
     result = subprocess.run(
         [
             sys.executable, "-m", "pytest",
@@ -38,7 +38,7 @@ def _run(test_id: str) -> bool:
         ],
         cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300,
     )
-    return result.returncode != 0
+    return result.returncode == 1 and "1 failed" in result.stdout
 
 
 @pytest.fixture
@@ -205,8 +205,8 @@ def test_mut_06_concurrent_race_is_detected(patched):
     """Replacing IMMEDIATE with a deferred transaction opens the race."""
     patched(
         SRC / "blackforge_broker.py",
-        '            con.execute("BEGIN IMMEDIATE")',
-        '            con.execute("BEGIN")',
+        '            con.execute("BEGIN IMMEDIATE")\n            grant = con.execute(',
+        '            con.execute("BEGIN")\n            grant = con.execute(',
     )
     assert _run("test_neg_06_concurrent_reservations_produce_at_most_one"), (
         "la carrera concurrente ya no se cierra con BEGIN IMMEDIATE"
@@ -263,7 +263,7 @@ def test_mut_08_outcome_unknown_is_detected(patched):
         """            self._mark(
                 attempt.attempt_id,
                 ExecutionAxis.OUTCOME_UNKNOWN,
-                reason=f"executor devolvio una excepcion: {type(exc).__name__}: {exc}",
+                reason=f"resultado o persistencia no acreditados: {type(exc).__name__}",
             )""",
         """            self._mark(
                 attempt.attempt_id,

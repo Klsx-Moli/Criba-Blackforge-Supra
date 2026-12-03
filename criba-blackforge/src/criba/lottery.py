@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
 import uuid
 import re
@@ -12,6 +11,8 @@ from collections import Counter
 from itertools import combinations
 from pathlib import Path
 from typing import Any
+
+from .profile_paths import profile_root
 
 from .constants import DATA_ROOT
 from .storage import Storage
@@ -46,8 +47,7 @@ def default_methods_file() -> Path:
 
 def default_output_dir() -> Path:
     """Return a writable, machine-independent directory for lottery results."""
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    return base / "CRIBA-Blackforge" / "lottery_results"
+    return profile_root() / "lottery_results"
 
 
 class LotteryEngine:

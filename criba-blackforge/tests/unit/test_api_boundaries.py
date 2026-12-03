@@ -41,3 +41,18 @@ def test_health_reports_loopback_binding(tmp_path) -> None:
 def test_serve_rejects_non_loopback_before_starting() -> None:
     with pytest.raises(ValueError, match="loopback"):
         serve("0.0.0.0", 8765)
+
+
+@pytest.mark.parametrize("count", [9, 12, 20])
+def test_fastapi_accepts_full_selector_range(tmp_path, count) -> None:
+    with TestClient(create_app(tmp_path / "selector.sqlite3")) as client:
+        response = client.post("/v1/activate", json={"query": QUERY, "supporting_methods": count})
+    assert response.status_code == 200, response.json()
+    assert len(response.json()["supporting_methods"]) == count
+
+
+@pytest.mark.parametrize("count", [0, 21, True, 12.0, "12"])
+def test_fastapi_keeps_selector_range_strict(tmp_path, count) -> None:
+    with TestClient(create_app(tmp_path / "selector.sqlite3")) as client:
+        response = client.post("/v1/activate", json={"query": QUERY, "supporting_methods": count})
+    assert response.status_code == 422

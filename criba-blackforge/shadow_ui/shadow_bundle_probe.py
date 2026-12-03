@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import traceback
 import urllib.request
@@ -18,7 +19,6 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtGui import QImage
-
 
 PROBLEM = "Reducir errores de registros de almacén sin aumentar tiempos de inspección."
 MAX_RUNTIME_S = 150.0
@@ -72,13 +72,59 @@ def restored_provenance_is_honest(summary: str) -> bool:
 
 
 def _read_project(endpoint: str, project_id: str) -> dict[str, Any]:
-    url = endpoint.rstrip("/") + "/api/v1/projects/" + project_id
-    with urllib.request.urlopen(url, timeout=8) as response:
-        if response.status != 200:
-            raise RuntimeError(f"SUPRA read returned {response.status}")
-        payload = json.load(response)
+    # Independent acceptance readback must contact the local artifact service
+    # directly, not a redirected service or an environment-configured proxy.
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        port = parsed.port
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+            or port is None
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("not a local HTTP endpoint")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", project_id) is None:
+            raise ValueError("invalid project ID")
+    except ValueError as exc:
+        raise RuntimeError("Invalid local SUPRA readback target") from exc
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    url = endpoint.rstrip("/") + "/api/v1/projects/" + project_id + "?artifact_only=true"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(url, timeout=8) as response:
+            if response.status != 200 or response.geturl() != url:
+                raise RuntimeError(f"SUPRA read returned {response.status}")
+            # This probe uses a small synthetic dossier, not an unlimited stream.
+            limit = 16 * 1024 * 1024
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise RuntimeError("SUPRA readback exceeds the probe response limit")
+            payload = json.loads(raw)
+    except urllib.error.URLError as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        raise RuntimeError("SUPRA readback transport failed") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("posture"), dict):
         raise RuntimeError("SUPRA GET did not return project posture")
+    if (
+        payload.get("project_id") != project_id
+        or payload["posture"].get("project_id") != project_id
+        or payload.get("artifact_read_contract") != "supra-artifact-read/1"
+        or payload.get("status_source") != "PERSISTED_STATE"
+        or payload.get("persisted_artifact_status") != "VERIFIED_FROM_ARTIFACT"
+        or payload.get("persisted_artifact_error_kind") is not None
+    ):
+        raise RuntimeError("SUPRA GET did not confirm the requested durable artifact")
     return payload
 
 
@@ -115,7 +161,9 @@ class BundleProbe(QObject):
                 if self.window.problem != PROBLEM:
                     raise RuntimeError("header submit did not update the canonical CRIBA problem")
                 if not self.window.topcards.btn_gen.isEnabled():
-                    raise RuntimeError("real Generate button is not enabled after problem submission")
+                    raise RuntimeError(
+                        "real Generate button is not enabled after problem submission"
+                    )
                 from criba.ui import actions
 
                 actions.on_generar(self.window)
@@ -168,7 +216,9 @@ class BundleProbe(QObject):
                     return
                 title = self.window.refs["ideaTitle"].text()
                 if title != f"SUPRA recuperado · {project_id}":
-                    raise RuntimeError(f"Second process did not restore the actual project: {title!r}")
+                    raise RuntimeError(
+                        f"Second process did not restore the actual project: {title!r}"
+                    )
                 summary = self.window.refs["ideaSummary"].text()
                 if not restored_provenance_is_honest(summary):
                     raise RuntimeError(f"UI failed to report restored provenance: {summary}")
@@ -178,19 +228,48 @@ class BundleProbe(QObject):
         except Exception as exc:
             self.fail(exc)
 
+    def viewport_measurement(self, scroller: Any, label: Any) -> dict[str, Any]:
+        """Record actual Qt geometry; never scroll or repair from the probe."""
+        if scroller is None or label is None:
+            return {"center_visible": False, "reason": "missing_widget"}
+        viewport = scroller.viewport()
+        rectangle = label.rect()
+        mapped = rectangle.translated(label.mapTo(viewport, rectangle.topLeft()))
+        view = viewport.rect()
+        intersection = mapped.intersected(view)
+        visible = label.isVisibleTo(self.window) and not mapped.isEmpty()
+        return {
+            "label_rect": list(mapped.getRect()),
+            "viewport_rect": list(view.getRect()),
+            "intersection_rect": list(intersection.getRect()),
+            "visible_to_window": bool(visible),
+            "center_visible": bool(visible and view.contains(mapped.center())),
+            "fully_visible": bool(visible and view.contains(mapped)),
+            "scroll_x": scroller.horizontalScrollBar().value(),
+            "scroll_y": scroller.verticalScrollBar().value(),
+            "scroll_y_max": scroller.verticalScrollBar().maximum(),
+        }
+
     def status_on_screen(self) -> bool:
-        scroller = getattr(self.window, "candidates_scroll", None)
-        label = self.window.refs["ideaTitle"]
-        if scroller is None or not label.isVisibleTo(self.window):
-            return False
-        point = label.mapTo(scroller.viewport(), label.rect().center())
-        return bool(scroller.viewport().rect().contains(point))
+        return bool(self.viewport_measurement(
+            getattr(self.window, "candidates_scroll", None),
+            self.window.refs["ideaTitle"],
+        )["center_visible"])
 
     def validate_project(self, project_id: str, *, restoring: bool) -> None:
-        if not project_id.startswith("astram2"):
+        if re.fullmatch(r"astram2(?:[0-9a-f]{10}|-[0-9a-f]{32})", project_id) is None:
             raise RuntimeError("project id not issued by canonical M2 flow")
+        path = self.home / "supra_state" / f"{project_id}.json"
+        if path.is_symlink() or not path.is_file() or path.stat().st_size < 100:
+            raise RuntimeError("durable SUPRA state artifact not found")
+        before = path.read_bytes()
         endpoint = os.environ.get("SUPRA_ENDPOINT", "")
         data = _read_project(endpoint, project_id)
+        if path.read_bytes() != before:
+            raise RuntimeError("SUPRA artifact changed during read-only validation")
+        artifact = json.loads(before)
+        if not isinstance(artifact, dict) or artifact.get("project_id") != project_id:
+            raise RuntimeError("durable SUPRA artifact identity mismatch")
         posture = data["posture"]
         receipt = posture.get("criba_dossier_receipt")
         if not isinstance(receipt, dict):
@@ -199,9 +278,8 @@ class BundleProbe(QObject):
             raise RuntimeError("planning receipt falsely claims execution")
         if receipt.get("scientific_status") != "NOT_VALIDATED":
             raise RuntimeError("planning receipt falsely claims scientific verification")
-        path = self.home / "supra_state" / f"{project_id}.json"
-        if not path.is_file() or path.stat().st_size < 100:
-            raise RuntimeError("durable SUPRA state artifact not found")
+        if artifact.get("criba_dossier_receipt") != receipt:
+            raise RuntimeError("HTTP receipt does not match the durable artifact")
         if restoring:
             summary = self.window.candidates.supra_output.toPlainText()
             if project_id not in summary:
@@ -212,25 +290,47 @@ class BundleProbe(QObject):
         self.report["project_id"] = project_id
         self.report["http_get_status"] = 200
         self.report["artifact_exists"] = True
+        self.report["artifact_sha256"] = hashlib.sha256(before).hexdigest()
+        self.report["artifact_read_contract"] = data["artifact_read_contract"]
         self.report["receipt_execution_status"] = receipt["execution_status"]
         self.report["receipt_scientific_status"] = receipt["scientific_status"]
-        self.report["ui_status_visible"] = self.window.refs["ideaEstadoChip"].isVisibleTo(self.window)
-        self.report["status_in_viewport"] = self.status_on_screen()
-        if not self.report["status_in_viewport"]:
-            raise RuntimeError("SUPRA status rendered but outside the visible scroll viewport")
+        self.report["ui_status_visible"] = self.window.refs["ideaEstadoChip"].isVisibleTo(
+            self.window
+        )
+        center_geometry = self.viewport_measurement(
+            getattr(self.window, "candidates_scroll", None), self.window.refs["ideaTitle"],
+        )
+        self.report["center_geometry"] = center_geometry
+        self.report["status_in_viewport"] = center_geometry["center_visible"]
+        tabs = self.window.candidates.output_tabs
+        output = self.window.candidates.supra_output
+        tab_index = tabs.indexOf(output)
+        self.report["supra_tab_visible"] = bool(
+            tab_index >= 0 and tabs.isTabVisible(tab_index)
+            and tabs.currentWidget() is output and output.isVisibleTo(self.window)
+        )
         side_status = self.window.right_panel.supra_result_status
         expected_mode = "SUPRA previo:" if restoring else "SUPRA actual:"
         if expected_mode not in side_status.text() or "NOT_VALIDATED" not in side_status.text():
-            raise RuntimeError(f"right-panel status missing real SUPRA GET facts: {side_status.text()}")
+            raise RuntimeError(
+                f"right-panel status missing real SUPRA GET facts: {side_status.text()}"
+            )
         area = self.window.right_panel_scroll
-        point = side_status.mapTo(area.viewport(), side_status.rect().center())
-        self.report["side_status_in_viewport"] = area.viewport().rect().contains(point)
+        side_geometry = self.viewport_measurement(area, side_status)
+        self.report["side_geometry"] = side_geometry
+        self.report["side_status_in_viewport"] = side_geometry["center_visible"]
+        if not self.report["status_in_viewport"]:
+            raise RuntimeError("SUPRA status rendered but outside the visible scroll viewport")
+        if not self.report["supra_tab_visible"]:
+            raise RuntimeError("SUPRA output tab is not available and selected")
         if not self.report["side_status_in_viewport"]:
             raise RuntimeError("SUPRA right-panel status is outside the visible viewport")
         self.report["provenance_source"] = data.get("status_source", "UNKNOWN")
 
     def complete(self) -> None:
-        self.report["status"] = "BUNDLED_JOURNEY_PASS" if self.mode == "journey" else "BUNDLED_RESTORE_PASS"
+        self.report["status"] = (
+            "BUNDLED_JOURNEY_PASS" if self.mode == "journey" else "BUNDLED_RESTORE_PASS"
+        )
         self.finish(0)
 
     def fail(self, exc: BaseException) -> None:
@@ -248,7 +348,9 @@ class BundleProbe(QObject):
         self.timer.stop()
         self.report["elapsed_s"] = round(time.monotonic() - self.started, 2)
         target = self.directory / f"{self.mode}-report.json"
-        target.write_text(json.dumps(self.report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        target.write_text(
+            json.dumps(self.report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
         self.app.exit(exit_code)
 
 

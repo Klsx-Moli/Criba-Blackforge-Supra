@@ -31,8 +31,10 @@ class _Health(BaseHTTPRequestHandler):
     payload: object = {}
     status_code = 200
     redirect = False
+    paths: list[str] = []
 
     def do_GET(self):
+        type(self).paths.append(self.path)
         if self.path == "/health" and type(self).redirect:
             self.send_response(302)
             self.send_header("Location", "/ready")
@@ -52,7 +54,7 @@ class _Health(BaseHTTPRequestHandler):
 @pytest.fixture()
 def probe_server():
     # A per-test subclass avoids state races with other tests in the suite.
-    handler = type("ProbeForTest", (_Health,), {})
+    handler = type("ProbeForTest", (_Health,), {"paths": []})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -96,6 +98,17 @@ def test_redirect_does_not_count_as_supra(launcher, probe_server):
         "storage": {},
     }
     assert not launcher.health_ok(endpoint)
+    assert handler.paths == ["/health"], "the redirect target must never be contacted"
+
+
+def test_local_health_does_not_inherit_http_proxy(launcher, probe_server, monkeypatch):
+    endpoint, handler = probe_server
+    handler.payload = {"status": "healthy", "service": "supra-agentic-taskmaster", "storage": {}}
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "")
+    assert launcher.health_ok(endpoint)
+    assert handler.paths == ["/health"]
 
 
 @pytest.mark.parametrize("endpoint", [

@@ -5,7 +5,6 @@ These tests never open Ollama, Hermes, a GGUF file, or the user's profile.
 from __future__ import annotations
 
 import json
-import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -36,22 +35,24 @@ def test_two_parallel_saves_use_distinct_temps_and_valid_final_json(
 ) -> None:
     """Deterministically fail old shared models.json.tmp implementation.
 
-    Both writers are stopped at os.replace. Old code used exactly one .tmp,
-    so two successful replacements are impossible at this barrier.
+    Both writers stage before the publication lock. A fixed staging path
+    fails the distinct-temp assertion; synchronizing inside os.replace
+    would deadlock the deliberately serialized publication.
     """
     destination = tmp_path / "models.json"
-    original_replace = os.replace
-    replace_gate = threading.Barrier(2, timeout=10)
+    original_mkstemp = config.tempfile.mkstemp
+    stage_gate = threading.Barrier(2, timeout=10)
     seen: list[str] = []
     seen_lock = threading.Lock()
 
-    def synchronized_replace(source, target):
+    def synchronized_stage(*args, **kwargs):
+        result = original_mkstemp(*args, **kwargs)
         with seen_lock:
-            seen.append(str(source))
-        replace_gate.wait()
-        return original_replace(source, target)
+            seen.append(result[1])
+        stage_gate.wait()
+        return result
 
-    monkeypatch.setattr(config.os, "replace", synchronized_replace)
+    monkeypatch.setattr(config.tempfile, "mkstemp", synchronized_stage)
     with ThreadPoolExecutor(max_workers=2) as pool:
         completed = list(
             pool.map(

@@ -79,7 +79,7 @@ class JuezInterprete:
                 if self.store
                 else None
             )
-            if self._cache_reusable(previo, cache_input, evidence, query):
+            if previo is not None and self._cache_reusable(previo, cache_input, evidence, query):
                 idea.update(previo["response"]["interpretation"])
                 idea["_registro"] = {"status": "deduplicated"}
             else:
@@ -115,7 +115,7 @@ class JuezInterprete:
                 if self.store and idea["_registro"]["status"] == "deduplicated":
                     # A concurrent writer may have won after our initial read.
                     elegido = self.store.get_verdict(idea["id"], modelo, run_id=run_id, seed=seed)
-                    if self._cache_reusable(elegido, cache_input, evidence, query):
+                    if elegido is not None and self._cache_reusable(elegido, cache_input, evidence, query):
                         idea.update(elegido["response"]["interpretation"])
                     else:
                         # The winning row may have changed since the atomic

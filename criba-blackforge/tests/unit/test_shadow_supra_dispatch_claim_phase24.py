@@ -16,8 +16,14 @@ pytest.importorskip("PySide6")
 from criba import dossier_batch as batch
 from criba.ui import actions
 from test_dossier_batch_phase15_integration import ENDPOINT, dossiers
-from test_shadow_supra_stale_callback_phase09 import harness, sheet, window
+from test_shadow_supra_stale_callback_phase09 import harness as harness, sheet, window
 from test_shadow_supra_first_dispatch_phase23 import _prepared, old_sheet
+
+
+@pytest.fixture(autouse=True)
+def bind_test_journal(monkeypatch, tmp_path):
+    from criba import supra_dossier as sd
+    monkeypatch.setattr(sd, "_dossiers_dir", lambda override=None: tmp_path if override is None else override)
 
 
 class HealthCrash:

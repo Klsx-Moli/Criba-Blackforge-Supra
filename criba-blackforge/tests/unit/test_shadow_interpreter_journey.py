@@ -684,19 +684,30 @@ def test_post_get_y_dossier_se_renderizan_separados_en_shadow(qapp, tmp_path):
     dossier = {"dossier_id": "dossier-real-1", "mecanismo": "m real"}
     report = {
         "dossiers": [dossier],
+        "batch_id": "batch-render",
+        "journal_recorded": True,
         "runs": [
             {
                 "dossier_id": "dossier-real-1",
                 "project_id": "proj-real-1",
                 "completion_status": "BLOCKED",
+                "scientific_status": "NOT_VALIDATED",
                 "secure_sandbox_status": "RESTRICTED_BOUND_PASS_NOT_ISOLATED",
                 "criba_mechanism_execution_status": "NOT_EXECUTED",
                 "read": actions._supra_lookup_read(_lookup_falso()),
             }
         ],
     }
-    win.invent_sheet = {"query": "q", "entries": []}
+    report["runs"][0]["read"]["receipt"].update(
+        mechanism_version="sha256:" + "a" * 64,
+        protocol_version="sha256:" + "b" * 64,
+    )
+    win.invent_sheet = {"query": "q", "entries": [],
+                        "dossiers": ["dossier-real-1"],
+                        "dossier_batch_id": "batch-render"}
     try:
+        actions._on_supra_dossiers_done(win, {**report, "journal_recorded": False})
+        assert win.candidates.supra_output.toPlainText() == ""
         actions._on_supra_dossiers_done(win, report)
         assert "dossier-real-1" in win.candidates.dossier_output.toPlainText()
         supra_text = win.candidates.supra_output.toPlainText()
@@ -747,7 +758,7 @@ def test_reapertura_recupera_ultimo_get_y_dossier_local(monkeypatch, tmp_path):
 
         def list_projects(self, *, limit: int):
             assert limit == 20
-            return SimpleNamespace(projects=[{"project_id": "proj-reopen-1"}])
+            return SimpleNamespace(projects=[{"project_id": "proj-reopen-1"}], storage_errors=[])
 
         def get_project(self, project_id: str):
             assert project_id == "proj-reopen-1"

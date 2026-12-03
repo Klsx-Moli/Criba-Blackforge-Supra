@@ -115,6 +115,17 @@ def exact(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+def _durable_lookup(lookup: Any) -> bool:
+    def field(name: str) -> Any:
+        return lookup.get(name) if isinstance(lookup, Mapping) else getattr(lookup, name, None)
+
+    return (
+        field("status_source") == "PERSISTED_STATE"
+        and field("persisted_artifact_status") == "VERIFIED_FROM_ARTIFACT"
+        and field("persisted_artifact_error_kind") is None
+    )
+
+
 @dataclass(slots=True)
 class Outcome:
     endpoint: str
@@ -212,7 +223,11 @@ class DossierWorkflow:
 
     def read(self, client: Any, target: str) -> Any:
         try:
-            lookup = client.get_project(target)
+            # Canonical clients acknowledge the explicit artifact-read contract.
+            # Legacy adapters must still supply durable provenance. Never retry
+            # an unsuccessful strict read through the ordinary cache endpoint.
+            artifact_read = getattr(client, "get_project_from_artifact", None)
+            lookup = artifact_read(target) if callable(artifact_read) else client.get_project(target)
         except Exception as exc:
             raise WorkflowError("SUPRA_READ_FAILED", "read", "Estado remoto no confirmado.",
                                 project_id=target, retryable=True) from exc
@@ -222,6 +237,10 @@ class DossierWorkflow:
         if lookup_project_id != target:
             raise WorkflowError("REMOTE_PROJECT_MISMATCH", "read", "Respuesta de otro proyecto.",
                                 project_id=target)
+        if not _durable_lookup(lookup):
+            raise WorkflowError("REMOTE_DURABILITY_UNCONFIRMED", "read",
+                                "SUPRA no confirmó un artefacto durable coherente.",
+                                project_id=target, retryable=True)
         return lookup
 
     def bind_local(self, lookup: Any) -> tuple[dict[str, Any] | None, str, str]:
@@ -249,6 +268,8 @@ class DossierWorkflow:
             return None, "RECEIPT_SCOPE_MISMATCH", "Receipt fuera del alcance de planificación."
         if any(not exact(receipt.get(remote)) for remote in IDENTITY.values()):
             return None, "RECEIPT_IDENTITY_INVALID", "Receipt con identidad no exacta."
+        if not _durable_lookup(lookup):
+            return None, "REMOTE_DURABILITY_UNCONFIRMED", "Artefacto durable no confirmado."
         try:
             local = self.bindings.load(receipt["criba_dossier_id"])
         except (OSError, ValueError):
@@ -367,9 +388,16 @@ class DossierWorkflow:
         client = self.http()
         health = self.health(client, None)
         try:
-            projects = dump(client.list_projects(limit=limit)).get("projects")
+            listing = dump(client.list_projects(limit=limit))
         except Exception as exc:
             raise WorkflowError("LIST_FAILED", "list", "Listado remoto no confirmado.", retryable=True) from exc
+        projects = listing.get("projects")
+        storage_errors = listing.get("storage_errors")
+        if not isinstance(storage_errors, list) or storage_errors:
+            # The newest artifact might be the one that could not be decoded.
+            # Do not silently select an older one or report an empty history.
+            raise WorkflowError("LIST_STORAGE_UNCONFIRMED", "list",
+                                "Listado incompleto: almacenamiento no confirmado.", retryable=True)
         if not isinstance(projects, list):
             raise WorkflowError("INVALID_PROJECT_LIST", "list", "Listado no estructurado.")
         if not projects:

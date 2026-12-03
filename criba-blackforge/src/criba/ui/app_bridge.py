@@ -19,6 +19,20 @@ class BlackforgeLaunchSpec:
     arguments: tuple[str, ...]
 
 
+def blackforge_arguments(
+    launch: BlackforgeLaunchSpec, database: str | Path, query: str = "",
+) -> list[str]:
+    """Keep the parent's exact database and pass a literal, bounded query."""
+    from ..constants import MAX_QUERY_CHARS
+
+    if len(query) > MAX_QUERY_CHARS or "\0" in query:
+        raise BlackforgeLaunchError("El problema no cabe en el traspaso a BLACKFORGE.")
+    arguments = [*launch.arguments, f"--database={Path(database).absolute()}"]
+    if query:
+        arguments.append(f"--query={query}")
+    return arguments
+
+
 class BlackforgeLaunchError(RuntimeError):
     """Raised when the packaged BLACKFORGE executable cannot be resolved."""
 
@@ -35,7 +49,7 @@ def resolve_blackforge_launch(
     any path that escapes the directory containing the CRIBA executable.
     """
 
-    running_executable = Path(executable or sys.executable).resolve()
+    running_executable = Path(executable or sys.executable).absolute()
     is_frozen = bool(getattr(sys, "frozen", False) if frozen is None else frozen)
 
     if not is_frozen:
@@ -48,10 +62,12 @@ def resolve_blackforge_launch(
             arguments=("-m", "criba.blackforge_gui"),
         )
 
-    candidate = running_executable.with_name("BLACKFORGE.exe").resolve()
+    running_executable = running_executable.resolve()
+    sibling = "BLACKFORGE.exe" if running_executable.suffix.lower() == ".exe" else "BLACKFORGE"
+    candidate = running_executable.with_name(sibling).resolve()
     if candidate.parent != running_executable.parent:
         raise BlackforgeLaunchError("La ruta de BLACKFORGE salió del directorio permitido.")
-    if candidate.name.casefold() != "blackforge.exe":
+    if candidate.name.casefold() != sibling.casefold():
         raise BlackforgeLaunchError("Nombre de ejecutable BLACKFORGE no permitido.")
     if not candidate.is_file():
         raise BlackforgeLaunchError(

@@ -14,9 +14,15 @@ from supra_agentic.models import (
     Subtask,
     TaskmasterStage,
     VerificationReport,
+    bind_verification_report,
     candidate_execution_identity,
 )
 from supra_agentic.state import ProjectStateManager
+
+
+def _bound_fixture(sm, project_id, report):
+    """Synthetic state-machine report, explicitly scoped to the fixture revision."""
+    return bind_verification_report(sm.get_project_snapshot(project_id)[0], report)
 
 
 def _fail_persistence(_project_id: str) -> None:
@@ -251,7 +257,7 @@ def test_project_lifecycle_transitions():
             verdict="PASS",
             rationale="Proof verified without memory mutations.",
         )
-        sm.record_verification(p.project_id, v_rep)
+        sm.record_verification(p.project_id, _bound_fixture(sm, p.project_id, v_rep))
 
         # Stage 4b: trusted restricted execution
         expected_identity = candidate_execution_identity(cand1)
@@ -376,7 +382,7 @@ def test_completed_workflow_preserves_completion_but_latest_failure_revises_exec
 
         sm.record_verification(
             p.project_id,
-            VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"),
+            _bound_fixture(sm, p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS")),
         )
         sm.record_restricted_execution(p.project_id, _result(True))
         completed = sm.complete_project(
@@ -492,7 +498,7 @@ def test_completion_gate_uses_current_attempt_not_last_arrival_after_restart():
         selected = sm.add_candidates(p.project_id, [cand], select_best=True).selected_candidate
         assert selected is not None
         identity = candidate_execution_identity(selected)
-        sm.record_verification(p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"))
+        sm.record_verification(p.project_id, _bound_fixture(sm, p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS")))
 
         a1, g1 = sm.issue_restricted_execution_attempt(p.project_id)
         old_pass = RestrictedExecutionResult(attempt_id=a1, attempt_generation=g1, candidate_id=identity["candidate_id"], mechanism_version=identity["mechanism_version"], claim_id=identity["claim_id"], protocol_version="sha256:" + "0" * 64, execution_semantics_version=RESTRICTED_EXECUTION_SEMANTICS_VERSION, action_type="RESTRICTED_CODE_RUN", passed=True, output_log="old pass", duration_ms=1)
@@ -537,7 +543,7 @@ def _project_with_authoritative_attempt(tmpdir: str):
     sm.add_candidates(p.project_id, [cand])
     sm.record_verification(
         p.project_id,
-        VerificationReport(candidate_id=cand.candidate_id, verdict="PASS"),
+        _bound_fixture(sm, p.project_id, VerificationReport(candidate_id=cand.candidate_id, verdict="PASS")),
     )
     attempt_id, generation = sm.issue_restricted_execution_attempt(p.project_id)
     identity = candidate_execution_identity(cand)
@@ -883,7 +889,7 @@ def test_whitespace_attempt_authority_cannot_preserve_completed_after_restart():
         identity = candidate_execution_identity(selected)
         sm.record_verification(
             p.project_id,
-            VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"),
+            _bound_fixture(sm, p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS")),
         )
         attempt_id, generation = sm.issue_restricted_execution_attempt(p.project_id)
         sm.record_restricted_execution(
@@ -936,7 +942,7 @@ def test_consumer_authority_ignores_last_arriving_stale_attempt():
         assert selected is not None
         identity = candidate_execution_identity(selected)
         sm.record_verification(
-            p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS")
+            p.project_id, _bound_fixture(sm, p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"))
         )
         old_attempt, old_generation = sm.issue_restricted_execution_attempt(p.project_id)
         current_attempt, current_generation = sm.issue_restricted_execution_attempt(p.project_id)
@@ -1028,7 +1034,7 @@ def test_issuing_new_attempt_invalidates_completed_immediately_and_after_restart
         identity = candidate_execution_identity(selected)
         sm.record_verification(
             p.project_id,
-            VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"),
+            _bound_fixture(sm, p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS")),
         )
         first_attempt, first_generation = sm.issue_restricted_execution_attempt(p.project_id)
         sm.record_restricted_execution(

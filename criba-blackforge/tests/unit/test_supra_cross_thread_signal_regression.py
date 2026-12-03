@@ -43,8 +43,7 @@ def _wait_for_condition(qapp, condition_fn, timeout_ms=5000):
     """
     loop = QEventLoop()
     timer = QTimer()
-    timer.timeout.connect(loop.quit)
-    timer.start(100)  # Check every 100ms
+    timer.start(20)  # Check until the condition or deadline
 
     def _check():
         qapp.processEvents()
@@ -52,6 +51,7 @@ def _wait_for_condition(qapp, condition_fn, timeout_ms=5000):
             timer.stop()
             loop.quit()
 
+    timer.timeout.connect(_check)
     QTimer.singleShot(0, _check)
     QTimer.singleShot(timeout_ms, loop.quit)
     loop.exec()
@@ -73,6 +73,7 @@ def test_supra_worker_signal_processed_via_eventloop(qapp, tmp_path, monkeypatch
     """
     sheet = {
         "query": "permisos",
+        "run_id": "cross-thread-regression",
         "seed": 42,
         "mode": "stratified",
         "entries": [
@@ -117,7 +118,7 @@ def test_supra_worker_signal_processed_via_eventloop(qapp, tmp_path, monkeypatch
 
     dispatched: list[list[dict]] = []
 
-    def fake_execute(dossiers, client=None):
+    def fake_execute(dossiers, client=None, *, batch_id, expected_endpoint):
         dispatched.append(dossiers)
         return {
             "health": {"status": "ok", "service": "SUPRA"},
@@ -139,6 +140,8 @@ def test_supra_worker_signal_processed_via_eventloop(qapp, tmp_path, monkeypatch
 
     monkeypatch.setattr(actions, "_execute_supra_dossiers", fake_execute)
 
+    errors = []
+    monkeypatch.setattr(actions, "show_error", lambda *args: errors.append(args[-1]))
     win = CribaMainWindow()
     try:
         win.invent_sheet = sheet
@@ -147,10 +150,11 @@ def test_supra_worker_signal_processed_via_eventloop(qapp, tmp_path, monkeypatch
         # KEY: Must use QEventLoop, NOT QTest.qWait, to pump cross-thread signals
         result = _wait_for_condition(
             qapp,
-            lambda: len(getattr(win, "_live_workers", [])) == 0,
+            lambda: bool(dispatched) and len(getattr(win, "_live_workers", [])) == 0,
             timeout_ms=5000,
         )
 
+        assert not errors, errors
         assert result, (
             "REGRESSION: QTest.qWait no bombea señales cross-thread; "
             "el worker terminó pero el signal 'done' no se procesó. "

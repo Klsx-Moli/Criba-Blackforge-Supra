@@ -134,6 +134,7 @@ class _Slice:
     chip: str
     title: str
     server_before_restart: dict = field(default_factory=dict)
+    strict_before_restart: dict = field(default_factory=dict)
     # VISIBILIDAD real, no solo el texto. ``QLabel.text()`` devuelve el
     # contenido también de un widget oculto, asi que leer el texto no
     # acredita que el estado se viera. Sin estos dos campos, un chip escrito
@@ -266,6 +267,12 @@ def slice_result(qapp):
         response = supra.get_project(outcome.project_id)
         assert response.status_code == 200, response.text[:400]
         outcome.server_before_restart = response.json()
+        strict = httpx.get(
+            f"{supra.endpoint}/api/v1/projects/{outcome.project_id}",
+            params={"artifact_only": "true"}, timeout=30.0,
+        )
+        assert strict.status_code == 200, strict.text[:400]
+        outcome.strict_before_restart = strict.json()
 
         # 4) persistence, measured: kill the process and read the state back
         supra.stop()
@@ -292,7 +299,9 @@ def test_slice_reads_real_state_back_into_the_interface(slice_result: _Slice) ->
     assert dossier["estado"] == "SUPRA_EJECUCION_PENDIENTE"
     assert prueba["estado_prueba"] == "NO_EJECUTADA"
 
-    assert "IN_PROCESS_MEMORY_CACHE" in slice_result.summary, slice_result.summary
+    assert "PERSISTED_STATE" in slice_result.summary, slice_result.summary
+    assert "verificada desde el artefacto" in slice_result.summary, slice_result.summary
+    assert "IN_PROCESS_MEMORY_CACHE" not in slice_result.summary
     assert "NO CONFIRMADA" not in slice_result.summary
     assert slice_result.project_id.startswith("astram2"), slice_result.project_id
     assert "SUPRA" in slice_result.chip
@@ -320,25 +329,20 @@ def test_real_state_is_actually_visible_not_just_written(slice_result: _Slice) -
 
 
 def test_slice_reads_real_state_back_into_the_interface_persisted(slice_result: _Slice) -> None:
-    """What the interface claims must be what the server actually persisted.
-
-    M3: this read happens in the same process that just wrote the project, so
-    the server answers from its in-process cache. It used to label that answer
-    ``PERSISTED_STATE`` anyway; it now declares the cache and separately reports
-    that the durable copy still matches. The receipt assertions below are the
-    original point of the test and are unchanged.
-    """
+    """Compare independent cache and strict reads; F57 UI uses the latter."""
     dossier = slice_result.dossier
-    body = slice_result.server_before_restart
+    cache = slice_result.server_before_restart
+    body = slice_result.strict_before_restart
+    assert cache["status_source"] == "IN_PROCESS_MEMORY_CACHE"
+    assert cache["persisted_artifact_status"] == "MATCHES_CACHE"
+    assert body["status_source"] == "PERSISTED_STATE"
+    assert body["persisted_artifact_status"] == "VERIFIED_FROM_ARTIFACT"
+    assert body["artifact_read_contract"] == "supra-artifact-read/1"
+    assert body["posture"] == cache["posture"]
     assert str(body["status"]) in slice_result.summary
     assert str(body["stage"]) in slice_result.summary
-    assert body["status_source"] == "IN_PROCESS_MEMORY_CACHE", body["status_source"]
-    assert body["persisted_artifact_status"] == "MATCHES_CACHE", (
-        body["persisted_artifact_status"]
-    )
-    # The interface must not label a cache hit as persisted state either.
-    assert "leído del estado persistido" not in slice_result.summary, slice_result.summary
-    assert "caché del proceso SUPRA" in slice_result.summary, slice_result.summary
+    assert "estado persistido" in slice_result.summary, slice_result.summary
+    assert "caché del proceso SUPRA" not in slice_result.summary
     receipt = body["posture"]["criba_dossier_receipt"]
     assert receipt["criba_dossier_id"] == dossier["dossier_id"]
     assert receipt["execution_status"] == "NOT_EXECUTED"
