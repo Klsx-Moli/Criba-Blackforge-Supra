@@ -57,11 +57,15 @@ def test_two_open_model_dialogs_cannot_silently_lose_first_save(
         app.processEvents()
 
 
-@pytest.mark.parametrize("corrupt", [
-    b"{broken",
-    b'{"future_version":2,"enabled":true,"profiles":[]}',
-    b"x" * 1_048_577,
-])
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        b"{broken",
+        b'{"future_version":2,"enabled":true,"profiles":[]}',
+        b"x" * 1_048_577,
+    ],
+    ids=["invalid-json", "unknown-schema", "over-size-limit"],
+)
 def test_model_dialog_never_overwrites_untrusted_existing_config(
     app, tmp_path, monkeypatch, corrupt,
 ):
