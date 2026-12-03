@@ -50,6 +50,27 @@ def _drain_qt_pool(qapp):
     qapp.processEvents()
 
 
+@pytest.fixture
+def fake_unavailable_interpreter(monkeypatch) -> None:
+    """Keep the shared-service wiring tests independent of Hermes and network."""
+    from criba.interprete import seleccion
+
+    class UnavailableInterpreter:
+        backend = "openai_compatible"
+        provider = "synthetic"
+        model = "synthetic-model"
+
+        def operativo(self) -> tuple[bool, str]:
+            return False, "sin proveedor en la prueba"
+
+    def build(backend=None, *, model=None):
+        assert backend == "openai_compatible"
+        assert model is None
+        return UnavailableInterpreter()
+
+    monkeypatch.setattr(seleccion, "construir_interprete", build)
+
+
 def _sheet_stub(query: str) -> dict:
     return {
         "query": query,
@@ -84,7 +105,9 @@ def _sheet_stub(query: str) -> dict:
     }
 
 
-def test_inventar_button_runs_shared_service(qapp, tmp_path, monkeypatch) -> None:
+def test_inventar_button_runs_shared_service(
+    qapp, tmp_path, monkeypatch, fake_unavailable_interpreter
+) -> None:
     calls: list[str] = []
 
     def _fake_invent(query: str, **_kw: object) -> dict:
@@ -102,14 +125,7 @@ def test_inventar_button_runs_shared_service(qapp, tmp_path, monkeypatch) -> Non
         actions.on_nueva_idea_no_dialog(win, "permisos excesivos de un agente")
         qapp.processEvents()
         actions.on_inventar(win)
-        # on_inventar corre el servicio en QThreadPool: espera acotada.
-        for _ in range(1000):
-            qapp.processEvents()
-            if getattr(win, "invent_sheet", None) is not None:
-                break
-            QTest.qWait(10)
-
-        assert getattr(win, "invent_sheet", None) is not None
+        assert _wait_for_sheet(win) is not None, win.errorBannerText.text()
         assert calls == ["permisos excesivos de un agente"]
         summary = win.refs["ideaSummary"].text()
         assert "1 candidatos" in summary
@@ -122,32 +138,34 @@ def test_inventar_button_runs_shared_service(qapp, tmp_path, monkeypatch) -> Non
         win.close()
 
 
-def _wait_for_sheet(qapp, win, timeout_ms=10000):
-    """Esperar a que el worker entregue invent_sheet.
-
-    QTest.qWait no bombea señales cross-thread de Qt (el worker corre en
-    QThreadPool y emite 'done' desde otro hilo). Sin un event loop real la
-    señal nunca se procesa y el test queda colgado. Usar QEventLoop con
-    timeout explícito es la forma canónica de esperar en tests Qt.
-    """
+def _wait_for_sheet(win, timeout_ms=10000):
+    """Pump queued Qt callbacks until the worker produces a sheet or fails."""
     from PySide6.QtCore import QEventLoop, QTimer
 
-    loop = QEventLoop()
+    def finished():
+        return (
+            getattr(win, "invent_sheet", None) is not None
+            or not getattr(win, "_live_workers", [])
+        )
 
-    def _check():
-        if getattr(win, "invent_sheet", None) is not None:
-            loop.quit()
-
-    timer = QTimer()
-    timer.timeout.connect(_check)
-    timer.start(50)
-    QTimer.singleShot(timeout_ms, loop.quit)
-    loop.exec()
-    timer.stop()
+    if not finished():
+        loop = QEventLoop()
+        poll = QTimer(loop)
+        deadline = QTimer(loop)
+        poll.timeout.connect(lambda: loop.quit() if finished() else None)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        poll.start(20)
+        deadline.start(timeout_ms)
+        loop.exec()
+        poll.stop()
+        deadline.stop()
     return getattr(win, "invent_sheet", None)
 
 
-def test_inventar_passes_default_store_like_cli(qapp, tmp_path, monkeypatch) -> None:
+def test_inventar_passes_default_store_like_cli(
+    qapp, tmp_path, monkeypatch, fake_unavailable_interpreter
+) -> None:
     """Auditoría de la base: la GUI llamaba a invent() sin almacén de
     evidencia — la interpretación desde la interfaz perdía la evidencia
     local que la CLI sí entrega. El cableado debe ser idéntico."""
@@ -171,7 +189,7 @@ def test_inventar_passes_default_store_like_cli(qapp, tmp_path, monkeypatch) -> 
         actions.on_nueva_idea_no_dialog(win, "permisos excesivos de un agente")
         qapp.processEvents()
         actions.on_inventar(win)
-        assert _wait_for_sheet(qapp, win) is not None
+        assert _wait_for_sheet(win) is not None, win.errorBannerText.text()
         assert kwargs_captured.get("store") is sentinel
     finally:
         win.close()
