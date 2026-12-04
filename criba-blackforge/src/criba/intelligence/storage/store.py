@@ -420,6 +420,34 @@ class IntelligenceStore:
                         ),
                     )
 
+    def save_cached_document(
+        self, doc: dict[str, Any], *, fallback_id: str, legacy_url: str = "",
+    ) -> str:
+        """Restore missing cached evidence, but never replace a durable version."""
+        doc_id, source_id = doc["doc_id"], doc["source_id"]
+        # Reserve the writer before identity lookup: another connection must
+        # not commit a fresh document between the missing check and the write.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = self.find_document_identity(source_id, doc_id=doc_id)
+            if existing is None and fallback_id != doc_id:
+                existing = self.find_document_identity(source_id, doc_id=fallback_id)
+            if existing is None and legacy_url:
+                existing = self.find_document_identity(source_id, url=legacy_url)
+            if existing is not None:
+                return (
+                    "duplicados" if existing["content_hash"] == doc["content_hash"]
+                    else "cache_conflicts"
+                )
+            if self.get_document(doc_id) is not None:
+                doc_id = fallback_id
+                if self.get_document(doc_id) is not None:
+                    return "cache_conflicts"
+            # save_document completes the one batch before returning. Do not
+            # add any transactional work after this nested connection context.
+            self.save_document({**doc, "doc_id": doc_id})
+            return "nuevos"
+
     def find_document_identity(
         self, source_id: str, *, doc_id: str = "", url: str = "", title: str = ""
     ) -> dict[str, Any] | None:

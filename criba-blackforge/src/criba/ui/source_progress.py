@@ -323,14 +323,15 @@ class SourceProgress(QWidget):
 
     def _set_summary(self, report: dict[str, Any]) -> None:
         totals = report.get("totals", {})
-        self.counter.setText(
-            t("sources.summary").format(
-                docs=totals.get("documentos", 0),
-                new=totals.get("nuevos", 0),
-                changed=totals.get("modificados", 0),
-                errors=totals.get("errores", 0),
-            )
+        summary = t("sources.summary").format(
+            docs=totals.get("documentos", 0),
+            new=totals.get("nuevos", 0),
+            changed=totals.get("modificados", 0),
+            errors=totals.get("errores", 0),
         )
+        if count := totals.get("cache_conflicts", 0):
+            summary += " · " + t("sources.cache_conflicts").format(count=count)
+        self.counter.setText(summary)
         status = report.get("state", "success")
         key = {
             "cancelled": "sources.cancelled",
