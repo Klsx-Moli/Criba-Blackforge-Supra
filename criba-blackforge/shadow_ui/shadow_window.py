@@ -890,7 +890,7 @@ class TopCardsWidget(QWidget):
         ):
             self.mode_selector.addItem(label, key)
         self.mode_selector.setCurrentIndex(self.mode_selector.findData("stratified"))
-        self.mode_selector.setToolTip("Modo del sorteo de métodos para esta ejecución.")
+        self.mode_selector.setToolTip("Modo del sorteo de métodos para Inventar.")
         controls_row.addWidget(self.mode_selector, stretch=1)
         seed_label = QLabel("Semilla:")
         seed_label.setProperty("caption", True)
@@ -956,7 +956,7 @@ class TopCardsWidget(QWidget):
             QPushButton:disabled {{ background: #0A1A18; border-color: #1E3A30; color: #3A6A58; }}
         """)
         self.btn_gen = btn_gen
-        btn_gen.clicked.connect(lambda: actions.on_inventar(win))
+        btn_gen.clicked.connect(lambda: actions.on_generar(win))
         _glow(btn_gen, SUCCESS, 26)
         btn_row.addWidget(btn_gen, stretch=1)
         btn_inv = QPushButton("⚗ Inventar")

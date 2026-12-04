@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 
-def test_deterministic_bundle_probe_does_not_call_the_cloud_generate_button(monkeypatch):
+def test_deterministic_bundle_probe_clicks_the_primary_generate_button():
     import sys
     from pathlib import Path
 
@@ -21,8 +21,7 @@ def test_deterministic_bundle_probe_does_not_call_the_cloud_generate_button(monk
         setText=lambda value: setattr(window, "problem", value),
         returnPressed=SimpleNamespace(emit=lambda: None)))
     window.topcards = SimpleNamespace(btn_gen=SimpleNamespace(
-        isEnabled=lambda: True, click=lambda: pytest.fail("cloud button is not a deterministic probe")))
-    monkeypatch.setattr("criba.ui.actions.on_generar", lambda win: calls.append(win))
+        isEnabled=lambda: True, click=lambda: calls.append(window)))
     probe = SimpleNamespace(window=window, mode="journey", screenshot=lambda _kind: None,
                             timer=SimpleNamespace(start=lambda: None),
                             fail=lambda error: pytest.fail(str(error)))

@@ -230,9 +230,7 @@ class BundleProbe(QObject):
                     raise RuntimeError(
                         "real Generate button is not enabled after problem submission"
                     )
-                from criba.ui import actions
-
-                actions.on_generar(self.window)
+                self.window.topcards.btn_gen.click()
                 self.stage = "GENERATE"
             elif self.mode == "restore":
                 self.stage = "RESTORE"

@@ -116,7 +116,7 @@ class InventionProbe(QObject):
             self.window.header.problem_input.returnPressed.emit()
             if self.window.problem != PROBLEM:
                 raise ValueError("Header did not submit the problem")
-            self.window.topcards.btn_gen.click()
+            self.window.topcards.btn_inv.click()
             self.stage = "SHADOW_GENERATE"
         except Exception as exc:
             self.fail(exc)

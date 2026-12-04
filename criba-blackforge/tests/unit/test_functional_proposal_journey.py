@@ -231,7 +231,7 @@ def test_shadow_run_inventar_forwards_mode_and_seed(monkeypatch, sheet):
     assert captured["seed"] == 123
 
 
-def test_shadow_primary_generate_uses_canonical_invention_service(
+def test_shadow_invent_button_uses_canonical_invention_service(
     qapp, tmp_path, sheet, monkeypatch
 ):
     calls = []
@@ -253,7 +253,7 @@ def test_shadow_primary_generate_uses_canonical_invention_service(
         ),
     )
     # Since F29, Shadow deliberately starts at "Cargar modelo". The old
-    # test clicked Generate without selecting one, and the new safety gate
+    # test clicked Invent without selecting one, and the new safety gate
     # correctly rejected it. Select a synthetic backend and authorize only
     # the mocked request, never a real provider.
     monkeypatch.delenv("CRIBA_EXTERNAL_API_KEY", raising=False)
@@ -279,7 +279,7 @@ def test_shadow_primary_generate_uses_canonical_invention_service(
     QTimer.singleShot(5000, loop.quit)
     try:
         actions._apply_new_problem(win, sheet["query"])
-        win.topcards.btn_gen.click()
+        win.topcards.btn_inv.click()
         loop.exec()
         assert calls == [(sheet["query"], win.store)]
         assert (
@@ -343,9 +343,9 @@ def test_shadow_and_blackforge_dispatch_every_lottery_mode_to_shared_service(
 ):
     """Paridad de cableado: ambas UI usan run_invention con los 5 modos.
 
-    Shadow llega por ``actions._run_inventar`` (entrada exacta de sus botones);
+    Shadow llega por ``actions._run_inventar`` (entrada del botón Inventar);
     BLACKFORGE llega por ``BlackforgeWindow._execute`` con el Worker sincronizado
-    para evitar Qt/hilos en la aserción. Ninguna ruta simula el servicio.
+    para evitar hilos. El servicio se sustituye para verificar ambos contratos de llamada.
     """
     captured: list[tuple[str, dict]] = []
 
