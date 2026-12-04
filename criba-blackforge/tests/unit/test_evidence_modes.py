@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from criba.evidence_modes import (
     apply_evidence_mode,
     evidence_banner,
@@ -53,13 +52,14 @@ def test_apply_mode_copies_sheet_and_entries() -> None:
     assert applied["evidence_status"] == "NO VALIDADO"
 
 
-def test_validated_mode_is_pending_until_supra_pass() -> None:
+def test_proposal_mode_does_not_authorize_supra_result() -> None:
     entry = {"evidence_mode": "validated"}
     assert evidence_status(entry) == "VALIDACIÓN PENDIENTE"
     assert "VALIDACIÓN PENDIENTE" in evidence_banner(entry)
     assert "Validado" not in evidence_banner(entry).splitlines()[0]
     entry["verification_status"] = "PASS"
-    assert evidence_status(entry) == "VALIDADO"
+    assert evidence_status(entry) == "VALIDACIÓN PENDIENTE"
+    assert "emitio verification PASS" not in evidence_banner(entry)
 
 
 def test_format_proposal_renders_each_mode_without_promoting_it() -> None:
@@ -86,3 +86,11 @@ def test_legacy_entries_default_to_creative() -> None:
     text = format_proposal(_sheet()["entries"][0])
     assert "MODO CREATIVO · NO VALIDADO" in text
     assert "Propuesta creativa" in text
+
+
+
+def test_corrupt_saved_mode_does_not_crash_proposal_view() -> None:
+    entry = _sheet()["entries"][0]
+    entry["evidence_mode"] = {"unrecognized": "validated"}
+    entry["verification_status"] = "PASS"
+    assert "MODO NO RECONOCIDO · NO VALIDADO" in format_proposal(entry)

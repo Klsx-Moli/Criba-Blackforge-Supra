@@ -38,6 +38,18 @@ def format_triz_catalog(entry: dict[str, Any]) -> str:
     return "\n".join(("TRIZ DE CATÁLOGO", *lines, "Aplicación no verificada."))
 
 
+def format_proposal_evidence(entry: dict[str, Any]) -> str:
+    """State the evidence level without taking a critique's word as proof."""
+    banner = evidence_banner(entry)
+    critique = entry.get("critica")
+    if isinstance(critique, dict) and critique.get("evaluation_status") == "CRITIQUED":
+        banner += (
+            "\n\nPERTINENCIA NO VERIFICADA\n"
+            "La crítica automática no equivale a una evaluación independiente."
+        )
+    return banner
+
+
 def format_proposal(entry: dict[str, Any], position: int = 1, total: int = 1) -> str:
     """Show the idea and mechanism, not the internal JSON or self-assessment."""
     sections = [f"Propuesta {position} de {total}"]
@@ -92,7 +104,7 @@ def format_proposal(entry: dict[str, Any], position: int = 1, total: int = 1) ->
         (
             "QUÉ SE PROPONE\n" + str(entry.get("hipotesis") or "No declarado"),
             "CÓMO FUNCIONARÍA\n" + str(entry.get("mecanismo") or "No declarado"),
-            evidence_banner(entry),
+            format_proposal_evidence(entry),
         )
     )
     if triz:

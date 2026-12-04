@@ -2,7 +2,9 @@
 
 ``creative`` and ``exploratory`` are deliberately *not* validation states.
 ``validated`` is a request for the SUPRA gate, not a claim: a proposal stays
-``VALIDACIÓN PENDIENTE`` until SUPRA reports ``verification PASS``.
+``VALIDACIÓN PENDIENTE`` in the proposal view. Authoritative SUPRA
+results are shown through the separate project readback, not through an
+unverified field in the proposal packet.
 """
 from __future__ import annotations
 
@@ -80,22 +82,14 @@ def apply_evidence_mode(sheet: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 def evidence_status(entry: dict[str, Any]) -> str:
-    """Resolve status without promoting anything on the generation path."""
-    spec = get_evidence_mode(entry.get("evidence_mode"))
-    if not spec.requires_supra_pass:
-        return spec.status
-    verification = str(entry.get("verification_status") or "").strip().upper()
-    return "VALIDADO" if verification == "PASS" else "VALIDACIÓN PENDIENTE"
+    """A proposal packet cannot establish an authoritative SUPRA result."""
+    return get_evidence_mode(entry.get("evidence_mode")).status
 
 
 def evidence_banner(entry: dict[str, Any]) -> str:
-    """Human-readable mode banner for proposal views."""
-    spec = get_evidence_mode(entry.get("evidence_mode"))
-    status = evidence_status(entry)
-    caveat = spec.caveat
-    if status == "VALIDADO":
-        caveat = (
-            "SUPRA emitio verification PASS; la eficacia operativa sigue "
-            "sujeta a prueba."
-        )
-    return f"MODO {spec.label.upper()} · {status}\n{caveat}"
+    """Human-readable mode banner for a potentially restored proposal."""
+    try:
+        spec = get_evidence_mode(entry.get("evidence_mode"))
+    except ValueError:
+        return "MODO NO RECONOCIDO · NO VALIDADO"
+    return f"MODO {spec.label.upper()} · {spec.status}\n{spec.caveat}"
