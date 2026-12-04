@@ -24,6 +24,70 @@ from PySide6.QtGui import QImage
 PROBLEM = "Reducir errores de registros de almacén sin aumentar tiempos de inspección."
 MAX_RUNTIME_S = 150.0
 SOURCE_FIXTURE_QUERY = "Organizar la rampa de un almacén de prueba."
+TRIZ_PROBLEM = "Reducir el peso de una caja reutilizable sin perder rigidez."
+TRIZ_INPUT = {"principle_numbers": [23, 3], "tradeoff": {
+    "improve": "Reducir peso", "protect": "Conservar rigidez",
+}}
+
+
+def drive_triz_sidebar(window: Any) -> dict[str, Any]:
+    """Exercise the real modal and return the JSON that the user sees."""
+    from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QPushButton, QTextEdit
+
+    app = QApplication.instance()
+    if app is None:
+        raise RuntimeError("Modal probe requires a Qt application")
+    sidebar = window.sidebar.buttons["navTecnicas"]
+    if not (sidebar.isVisibleTo(window) and sidebar.isEnabled()):
+        raise RuntimeError("Técnicas is unavailable")
+    observed: dict[str, Any] = {}
+    errors: list[Exception] = []
+    drive = QTimer(window)
+    drive.setSingleShot(True)
+
+    def visit() -> None:
+        dialog = app.activeModalWidget()
+        if dialog is None:
+            errors.append(RuntimeError("Técnicas did not open a modal"))
+            return
+        try:
+            if dialog.parent() is not window:
+                raise RuntimeError("Técnicas modal does not belong to Shadow")
+            picker = dialog.findChild(QComboBox)
+            index = picker.findData("T057")
+            if index < 0 or picker.findData("T058") != -1:
+                raise RuntimeError("Unexpected TRIZ canon exposure")
+            picker.setCurrentIndex(index)
+            entry = next(x for x in dialog.findChildren(QLineEdit)
+                         if x.placeholderText().startswith("Problema/entrada"))
+            entry.setText(TRIZ_PROBLEM)
+            output, params = dialog.findChildren(QTextEdit)
+            run = next(x for x in dialog.findChildren(QPushButton)
+                       if x.text() == "Ejecutar técnica")
+            params.setPlainText(json.dumps(TRIZ_INPUT, ensure_ascii=False))
+            run.click()
+            observed["rendered"] = json.loads(output.toPlainText())
+            params.setPlainText("null")
+            run.click()
+            observed["invalid_message"] = output.toPlainText()
+        except (AttributeError, StopIteration, TypeError, ValueError, RuntimeError) as exc:
+            errors.append(exc)
+        finally:
+            dialog.close()
+
+    drive.timeout.connect(visit)
+    drive.start(0)
+    try:
+        sidebar.click()
+    finally:
+        drive.stop()
+        drive.deleteLater()
+    if errors:
+        raise RuntimeError("Packaged TRIZ modal failed") from errors[0]
+    if not observed or sidebar.isChecked():
+        raise RuntimeError("Técnicas panel did not complete its real interaction")
+    return observed
+
 
 
 def verify_rendered_image(
@@ -174,6 +238,12 @@ class BundleProbe(QObject):
                 self.stage = "RESTORE"
             elif self.mode == "sources":
                 self.begin_sources()
+            elif self.mode == "techniques":
+                self.stage = "TECHNIQUES"
+                self.report.update(drive_triz_sidebar(self.window))
+                self.report.update(status="BUNDLED_TECHNIQUES_OBSERVED", transport="NONE")
+                self.finish(0)
+                return
             else:
                 raise ValueError("unsupported probe mode")
             self.timer.start()
@@ -429,10 +499,10 @@ def start_bundle_probe(app: Any, window: Any, home: Path, mode: str) -> BundlePr
             or not home.parent.name.startswith("criba-shadow-release-")
             or os.environ.get("CRIBASHADOW_HOME") != str(home)):
         raise RuntimeError("Bundled probe refuses any non-temporary user-data directory")
-    if mode == "sources":
+    if mode in {"sources", "techniques"}:
         system_temp = Path(tempfile.gettempdir()).resolve()
         if home.is_symlink() or not home.resolve().is_relative_to(system_temp):
-            raise RuntimeError("Bundled sources probe requires an isolated system-temp profile")
+            raise RuntimeError("Bundled local probe requires an isolated system-temp profile")
     if mode in {"invention", "invention-restore"}:
         from shadow_invention_probe import InventionProbe
 
