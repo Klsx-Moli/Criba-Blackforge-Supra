@@ -1171,9 +1171,10 @@ def _finish_sources_controls(win: Any) -> None:
     win._source_refresh_running = False
     win.refs["actualizarFuentesBtn"].setEnabled(True)
     win.refs["actualizarFuentesBtn"].setText(t("shadow.actualizar"))
-    profile = win.refs.get("sourcesProfile")
-    if profile is not None:
-        profile.setEnabled(True)
+    for key in ("sourcesProfile", "sourcesCacheOnly"):
+        widget = win.refs.get(key)
+        if widget is not None:
+            widget.setEnabled(True)
 
 
 def on_cancel_sources(win: Any) -> None:
@@ -1197,8 +1198,11 @@ def on_actualizar(win: Any) -> None:
     problem = str(win.problem or "")
     profile_widget = win.refs.get("sourcesProfile")
     profile = str(profile_widget.currentData() or "general") if profile_widget else "general"
-    if profile_widget is not None:
-        profile_widget.setEnabled(False)
+    cache_widget = win.refs.get("sourcesCacheOnly")
+    offline = bool(cache_widget is not None and cache_widget.isChecked())
+    for widget in (profile_widget, cache_widget):
+        if widget is not None:
+            widget.setEnabled(False)
     panel = win.refs.get("sourcesProgress")
     if panel is not None:
         panel.begin()
@@ -1220,6 +1224,7 @@ def on_actualizar(win: Any) -> None:
             return refresh_sources(
                 _refresh_queries(problem),
                 profile=profile,
+                offline=offline,
                 store=store,
                 on_progress=worker.signals.progress.emit,
                 cancel_event=cancel,

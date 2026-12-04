@@ -17,6 +17,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "sources.cancelled": "Actualización cancelada",
         "sources.partial": "Actualización parcial",
         "sources.cached": "Resultados de caché",
+        "sources.cache_only": "Solo caché",
+        "sources.cache_only.help": "Consulta la caché local sin enviar el objetivo a Internet.",
+        "sources.refresh_privacy": (
+            "Sin Solo caché, la actualización puede enviar el objetivo a las fuentes seleccionadas."
+        ),
         "sources.cache_conflicts": "{count} versiones de caché no aplicadas",
         "sources.queries": "{done}/{total} consultas completadas",
         "sources.current_query": "Ahora: {source} → «{query}»",
@@ -223,6 +228,11 @@ _STRINGS: dict[str, dict[str, str]] = {
         "sources.cancelled": "Update cancelled",
         "sources.partial": "Partial update",
         "sources.cached": "Cached results",
+        "sources.cache_only": "Cache only",
+        "sources.cache_only.help": "Read the local cache without sending the goal to the internet.",
+        "sources.refresh_privacy": (
+            "With Cache only off, refreshing may send the goal to the selected sources."
+        ),
         "sources.cache_conflicts": "{count} cached versions not applied",
         "sources.queries": "{done}/{total} searches completed",
         "sources.current_query": "Now: {source} → “{query}”",

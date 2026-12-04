@@ -316,6 +316,7 @@ class ShadowActionContext:
             "actualizarFuentesBtn": tc.btn_act,
             "sourcesProgress": tc.sources_progress,
             "sourcesProfile": tc.sources_profile,
+            "sourcesCacheOnly": tc.sources_cache_only,
             "staleBand": tc.stale_warn,
             "sourceBars": {},
             # actividad reciente (layout real dentro de la tarjeta)

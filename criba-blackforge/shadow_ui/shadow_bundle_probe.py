@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 import traceback
 import urllib.request
@@ -22,6 +23,7 @@ from PySide6.QtGui import QImage
 
 PROBLEM = "Reducir errores de registros de almacén sin aumentar tiempos de inspección."
 MAX_RUNTIME_S = 150.0
+SOURCE_FIXTURE_QUERY = "Organizar la rampa de un almacén de prueba."
 
 
 def verify_rendered_image(
@@ -170,6 +172,8 @@ class BundleProbe(QObject):
                 self.stage = "GENERATE"
             elif self.mode == "restore":
                 self.stage = "RESTORE"
+            elif self.mode == "sources":
+                self.begin_sources()
             else:
                 raise ValueError("unsupported probe mode")
             self.timer.start()
@@ -184,7 +188,9 @@ class BundleProbe(QObject):
                 raise RuntimeError(
                     f"UI error in {self.stage}: {self.window.errorBannerText.text()}"
                 )
-            if self.stage == "GENERATE":
+            if self.stage == "SOURCES":
+                self.poll_sources()
+            elif self.stage == "GENERATE":
                 packet = self.window.packet
                 if packet is None or getattr(self.window, "_live_workers", []):
                     return
@@ -227,6 +233,69 @@ class BundleProbe(QObject):
                 self.complete()
         except Exception as exc:
             self.fail(exc)
+
+    def begin_sources(self) -> None:
+        """A missing entry must stay offline even if the click wiring regresses."""
+        from criba.intelligence.sources.transport import Transport
+
+        self.source_transport_attempts = 0
+
+        def reject_network(*_args: Any, **_kwargs: Any) -> Any:
+            self.source_transport_attempts += 1
+            raise RuntimeError("Network disabled in the isolated source probe")
+
+        # Only in the dedicated, isolated EXE process. Never substitute results:
+        # source cache, worker, report and document store all remain production.
+        Transport._real_sender = staticmethod(reject_network)  # type: ignore[method-assign]
+        self.report["transport"] = "CACHE_ONLY_WITH_EGRESS_TRIPWIRE"
+        window = self.window
+        cards = window.topcards
+        window.header.problem_input.setText(SOURCE_FIXTURE_QUERY)
+        window.header.problem_input.returnPressed.emit()
+        if (
+            window.problem != SOURCE_FIXTURE_QUERY
+            or cards.sources_profile.currentData() != "general"
+            or cards.sources_cache_only.isChecked()
+            or not cards.sources_cache_only.isVisibleTo(window)
+            or not cards.btn_act.isVisibleTo(window)
+        ):
+            raise RuntimeError("Unexpected source controls at start of the isolated probe")
+        cards.sources_cache_only.click()
+        cards.btn_act.click()
+        if not window._source_refresh_running:
+            raise RuntimeError("Actual source button did not start its refresh")
+        self.stage = "SOURCES"
+
+    def poll_sources(self) -> None:
+        window = self.window
+        if window._source_refresh_running:
+            return
+        from criba.ui.i18n import t
+
+        report = window.sources_report
+        cards = window.topcards
+        if (
+            not isinstance(report, dict)
+            or report.get("offline") is not True
+            or report.get("network_acquisition") is not False
+            or report.get("state") != "partial"
+            or window.sources_updated_at is not None
+            or self.source_transport_attempts != 0
+            or not cards.sources_cache_only.isChecked()
+            or not cards.sources_cache_only.isEnabled()
+            or not cards.btn_act.isEnabled()
+            or not cards.sources_progress.label.isVisibleTo(window)
+            or cards.sources_progress.label.text() != t("sources.partial")
+        ):
+            raise RuntimeError("Cache-only result was not visibly and honestly reported")
+        self.report.update(
+            status="BUNDLED_SOURCES_PASS",
+            run_id=report.get("run_id"),
+            transport_attempts=self.source_transport_attempts,
+            visible_partial=True,
+        )
+        self.screenshot("cache-only")
+        self.finish(0)
 
     def viewport_measurement(self, scroller: Any, label: Any) -> dict[str, Any]:
         """Record actual Qt geometry; never scroll or repair from the probe."""
@@ -360,6 +429,10 @@ def start_bundle_probe(app: Any, window: Any, home: Path, mode: str) -> BundlePr
             or not home.parent.name.startswith("criba-shadow-release-")
             or os.environ.get("CRIBASHADOW_HOME") != str(home)):
         raise RuntimeError("Bundled probe refuses any non-temporary user-data directory")
+    if mode == "sources":
+        system_temp = Path(tempfile.gettempdir()).resolve()
+        if home.is_symlink() or not home.resolve().is_relative_to(system_temp):
+            raise RuntimeError("Bundled sources probe requires an isolated system-temp profile")
     if mode in {"invention", "invention-restore"}:
         from shadow_invention_probe import InventionProbe
 

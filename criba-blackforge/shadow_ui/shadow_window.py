@@ -36,6 +36,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -1016,9 +1017,15 @@ class TopCardsWidget(QWidget):
         self.sources_profile.addItem(_t("sources.profile.general"), "general")
         self.sources_profile.addItem(_t("sources.profile.blackforge"), "blackforge")
         l4.addWidget(self.sources_profile)
+        self.sources_cache_only = QCheckBox()
+        self.sources_cache_only.setObjectName("sourcesCacheOnly")
+        bind_text(self.sources_cache_only, "sources.cache_only")
+        l4.addWidget(self.sources_cache_only)
         btn_act = QPushButton("↻ Actualizar fuentes")
         bind_text(btn_act, "shadow.actualizar")
         self.btn_act = btn_act
+        bind_callback(lambda: self.sources_cache_only.setToolTip(_t("sources.cache_only.help")))
+        bind_callback(lambda: btn_act.setToolTip(_t("sources.refresh_privacy")))
         btn_act.clicked.connect(lambda: actions.on_actualizar(win))
         l4.addWidget(btn_act)
         self.sources_progress = SourceProgress()

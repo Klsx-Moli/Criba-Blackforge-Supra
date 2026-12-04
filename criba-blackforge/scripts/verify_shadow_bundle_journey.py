@@ -2,7 +2,8 @@
 
 Automation operates only on TemporaryDirectory; screenshots come from Qt's
 paint buffer and are not evidence of a human-visible interactive desktop.
-The frozen application is not modified or mocked during either phase.
+The two SUPRA phases use the unmodified runtime. A separate sources phase
+seeds an isolated SQLite cache and rejects egress without mocking responses.
 
 Windows: python scripts/verify_shadow_bundle_journey.py dist/CribaShadow/CribaShadow.exe \
     --artifacts bundle-verification
@@ -11,19 +12,26 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import re
-import struct
 import json
 import os
+import re
 import shutil
+import sqlite3
+import struct
 import subprocess
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 PHASES = {"journey": "BUNDLED_JOURNEY_PASS", "restore": "BUNDLED_RESTORE_PASS"}
 _PROJECT_ID = re.compile(r"astram2(?:[0-9a-f]{10}|-[0-9a-f]{32})")
+_SOURCE_FIXTURE_QUERY = "Organizar la rampa de un almacén de prueba."
+_SOURCE_FIXTURE_DATE = "2026-10-01T10:00:00Z"
+_SOURCE_FIXTURE_TITLE = "Guía sintética de una rampa de almacén"
+_SOURCE_FIXTURE_IDS = ("crossref", "github", "google_patents")
+
 
 
 def _file_sha256(path: Path) -> str:
@@ -148,6 +156,8 @@ def _launch(exe: Path, home: Path, mode: str, *, expected: str = "", timeout_s: 
     environment["CRIBASHADOW_EXPECTED_PROJECT_ID"] = expected
     environment.pop("SUPRA_ENDPOINT", None)
     environment.pop("QT_QPA_PLATFORM", None)
+    if mode == "sources":
+        environment.pop("CRIBA_IIE_EXTRA_SOURCES", None)
     report_path = home / "bundle-verification" / f"{mode}-report.json"
     process = subprocess.Popen(
         [str(exe.resolve())], cwd=str(exe.parent.resolve()), env=environment,
@@ -176,6 +186,107 @@ def _launch(exe: Path, home: Path, mode: str, *, expected: str = "", timeout_s: 
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=12)
+
+
+def _seed_source_fixture(home: Path) -> None:
+    from criba.intelligence.contracts import EvidenceDocument, ProvenanceRecord
+    from criba.intelligence.storage.store import IntelligenceStore
+
+    with closing(IntelligenceStore(home / "intelligence.sqlite3")) as store:
+        for source in _SOURCE_FIXTURE_IDS:
+            doc = EvidenceDocument(
+                doc_id=f"bundle-fixture-{source}", source_id=source, kind="paper",
+                title=_SOURCE_FIXTURE_TITLE,
+                url=f"https://example.test/warehouse/{source}",
+                provenance=ProvenanceRecord(source_id=source, retrieved_at=_SOURCE_FIXTURE_DATE),
+            )
+            # Intentionally omit Wikipedia: the real adapters must not fall through to HTTP.
+            store.cache_set(f"src:{source}:q:{_SOURCE_FIXTURE_QUERY}:n:5:[]", [doc.to_dict()], 600)
+
+
+def _assert_source_fixture(home: Path, receipt: dict[str, Any]) -> None:
+    run = receipt.get("run_id")
+    if (
+        receipt.get("mode") != "sources"
+        or receipt.get("status") != "BUNDLED_SOURCES_PASS"
+        or type(receipt.get("actual_exit_code")) is not int
+        or receipt["actual_exit_code"] != 0
+        or receipt.get("visible_partial") is not True
+        or receipt.get("transport") != "CACHE_ONLY_WITH_EGRESS_TRIPWIRE"
+        or type(receipt.get("transport_attempts")) is not int
+        or receipt["transport_attempts"] != 0
+        or not isinstance(run, str) or re.fullmatch(r"[a-f0-9]{32}", run) is None
+        or not _image_matches(home / "bundle-verification", "sources", "cache-only",
+                              receipt.get("image_cache-only"))
+    ):
+        raise RuntimeError("Frozen sources probe did not attest its actual UI result")
+    path = home / "intelligence.sqlite3"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Frozen sources fixture did not leave evidence on disk")
+    # Independent query after complete process exit; the fixture seeds no document rows.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        audits = db.execute(
+            "SELECT cache_key, payload FROM intel_cache WHERE cache_key LIKE 'refresh:%'"
+        ).fetchall()
+        docs = db.execute(
+            "SELECT doc_id, source_id, title, provenance FROM intel_documents ORDER BY source_id"
+        ).fetchall()
+    if len(audits) != 1 or audits[0][0] != f"refresh:{run}":
+        raise RuntimeError("Frozen sources UI receipt is not backed by its durable report")
+    report = json.loads(audits[0][1])
+    if not isinstance(report, dict) or not isinstance(report.get("totals"), dict):
+        raise RuntimeError("Frozen sources audit has an invalid shape")
+    totals = report["totals"]
+    counters = {
+        "consultas": 4, "documentos": 3, "nuevos": 3, "modificados": 0,
+        "duplicados": 0, "errores": 1, "http_requests": 0,
+        "cached_queries": 3, "network_queries": 0,
+    }
+    sources = report.get("per_source")
+    if (
+        not isinstance(sources, list) or not all(isinstance(row, dict) for row in sources)
+        or report.get("run_id") != run or report.get("queries") != [_SOURCE_FIXTURE_QUERY]
+        or report.get("profile") != "general" or report.get("state") != "partial"
+        or report.get("report_persisted") is not True or report.get("persisted") is not True
+        or report.get("offline") is not True or report.get("network_acquisition") is not False
+        or any(type(totals.get(key)) is not int or totals[key] != value
+               for key, value in counters.items())
+        or len(sources) != 4
+        or {row["source_id"] for row in sources} != {*_SOURCE_FIXTURE_IDS, "wikipedia"}
+        or any(row["offline_blocked"] is not (row["source_id"] == "wikipedia")
+               for row in sources)
+    ):
+        raise RuntimeError("Durable sources audit did not record the intentional cache miss")
+    observed = []
+    for doc_id, source, title, raw_provenance in docs:
+        provenance = json.loads(raw_provenance)
+        if not isinstance(provenance, dict) or provenance.get("source_id") != source:
+            raise RuntimeError("Frozen source document lost its provenance")
+        observed.append((doc_id, source, title, provenance.get("retrieved_at")))
+    if observed != [
+        (f"bundle-fixture-{source}", source, _SOURCE_FIXTURE_TITLE, _SOURCE_FIXTURE_DATE)
+        for source in _SOURCE_FIXTURE_IDS
+    ]:
+        raise RuntimeError("Frozen sources refresh did not preserve the expected evidence")
+
+
+def _verify_frozen_sources(exe: Path, artifacts: Path) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="criba-shadow-release-") as temp:
+        home = Path(temp) / "isolated-state"
+        _seed_source_fixture(home)
+        try:
+            receipt = _launch(exe, home, "sources", timeout_s=50)
+            _assert_source_fixture(home, receipt)
+        finally:
+            source = home / "bundle-verification"
+            if source.is_dir():
+                for path in source.iterdir():
+                    if path.is_file() and path.suffix.lower() in {".png", ".json"}:
+                        shutil.copy2(path, artifacts / path.name)
+    return {
+        "status": receipt["status"], "durable_evidence_verified": True,
+        "source_network_requests": 0, "deliberate_cache_miss": "wikipedia",
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,11 +330,16 @@ def main(argv: list[str] | None = None) -> int:
             if result["status"] == "BUNDLED_E2E_PASS":
                 result = summarize(journey, restore, artifact_dir=args.artifacts,
                                    artifact_sha256=durable_digest)
+            if result["status"] == "BUNDLED_E2E_PASS":
+                result["sources"] = _verify_frozen_sources(args.exe, args.artifacts)
             final_exe_sha256 = _file_sha256(args.exe)
             if exe_sha256 != final_exe_sha256:
                 raise RuntimeError("EXE bytes changed during acceptance")
             result["exe_sha256"] = exe_sha256
-    except (RuntimeError, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (
+        RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as exc:
         result.update(status="BUNDLED_E2E_FAIL", bundle_real_qt_callbacks=False,
                       real_supra_http_readback=False,
                       durable_state_restored_after_full_process_restart=False)
