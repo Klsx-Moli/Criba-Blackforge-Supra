@@ -30,7 +30,7 @@ def format_triz_catalog(entry: dict[str, Any]) -> str:
         )
         lines.extend((
             f'{item["operator_id"]} · {position}',
-            f'Paso del catálogo: {item["catalog_transformation"]}',
+            f'Paso registrado en el cruce: {item["catalog_transformation"]}',
             f'Aportación declarada: {item["reported_operation"] or "No declarada"}',
         ))
     if not lines:

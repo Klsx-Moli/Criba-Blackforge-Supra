@@ -50,6 +50,15 @@ class TrizPrinciple:
             raise ValueError(f"technique_id must be {TRIZ_TECHNIQUE_ID}")
 
 
+    def to_dict(self) -> dict[str, int | str]:
+        return {
+            "number": self.number,
+            "name": self.name,
+            "description": self.description,
+            "technique_id": self.technique_id,
+        }
+
+
 _PRINCIPLES: tuple[TrizPrinciple, ...] = (
     TrizPrinciple(1, "Segmentation", "Divide an object or process into independent parts."),
     TrizPrinciple(2, "Taking out", "Separate the only necessary part or property from the whole."),
@@ -141,6 +150,50 @@ def generate_triz_hypotheses(
     return candidates
 
 
+class TrizPreparedPrompt(TypedDict):
+    number: int
+    name: str
+    technique_id: str
+    problem: str
+    prompt: str
+    kind: str
+    validation: str
+    matrix_available: bool
+
+
+def prepare_triz_selection(problem: str, principle_numbers: object) -> list[TrizPreparedPrompt]:
+    """Prepare reasoning questions in the caller's explicit order, without execution."""
+    normalized = problem.strip()
+    if not normalized:
+        raise ValueError("T057 requiere un problema no vacío")
+    if (
+        not isinstance(principle_numbers, list)
+        or not 1 <= len(principle_numbers) <= PRINCIPLES_COUNT
+        or any(type(number) is not int or not 1 <= number <= PRINCIPLES_COUNT
+               for number in principle_numbers)
+        or len(set(principle_numbers)) != len(principle_numbers)
+    ):
+        raise ValueError("principle_numbers debe contener enteros distintos entre 1 y 40")
+    selected = [get_principle(number) for number in principle_numbers]
+    return [
+        {
+            "number": principle.number,
+            "name": principle.name,
+            "technique_id": principle.technique_id,
+            "problem": normalized,
+            "prompt": (
+                f"Problema: {normalized}. {principle.description} "
+                "¿Qué cambio concreto aplicaría el principio? "
+                "Define una comparación medible y una condición de fracaso."
+            ),
+            "kind": "HYPOTHESIS_PROMPT",
+            "validation": "NOT_VERIFIED",
+            "matrix_available": CONTRADICTION_MATRIX_AVAILABLE,
+        }
+        for principle in selected
+    ]
+
+
 class CatalogTrizTrace(TypedDict):
     operator_id: str
     catalog_transformation: str
@@ -155,6 +208,8 @@ def catalog_triz_trace(entry: Mapping[str, object]) -> list[CatalogTrizTrace]:
 
     The two ordered records are the local input prepared for interpretation,
     not a receipt for a request or proof that a model applied them.
+    The transformation is from that snapshot, not read from the current
+    catalog. History or caller-supplied methods can differ from it.
     """
     raw = entry.get("cross_operational_records")
     if not isinstance(raw, list) or len(raw) != 2 or not all(isinstance(r, dict) for r in raw):

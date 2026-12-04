@@ -386,7 +386,8 @@ def show_tecnicas(win: Any) -> None:
     params_txt = QTextEdit()
     params_txt.setPlaceholderText(
         'Parámetros canónicos JSON (opcional), p. ej.\n'
-        '{"dimensions": {"a": ["x", "y"], "b": ["1", "2"]}}')
+        '{"dimensions": {"a": ["x", "y"], "b": ["1", "2"]}}\n'
+        'TRIZ (T057): {"principle_numbers": [23, 3]}')
     params_txt.setMaximumHeight(90)
     btn = QPushButton("Ejecutar técnica")
     btn.setObjectName("primary")

@@ -376,7 +376,11 @@ def execute_technique(
             "usar la API Python del operador"
         )
     operator_ref, adapt = adapter
-    args, kwargs = adapt(problem or "", params or {}, list(documents or []))
+    if technique_id == "T057" and params is not None and "principle_numbers" in params:
+        operator_ref = "criba.intelligence.invention.triz.prepare_triz_selection"
+        args, kwargs = (problem or "", params["principle_numbers"]), {}
+    else:
+        args, kwargs = adapt(problem or "", params or {}, list(documents or []))
     if operator_ref.startswith("composite:"):
         output = _run_composite(operator_ref, args, kwargs)
     else:

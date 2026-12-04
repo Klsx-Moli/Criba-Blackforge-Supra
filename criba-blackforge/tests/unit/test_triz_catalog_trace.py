@@ -109,3 +109,16 @@ def test_shadow_triz_trace_stays_visible_when_expanding(tmp_path, monkeypatch):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_shadow_distinguishes_stored_triz_step_from_current_catalog():
+    entry = _entry()
+    saved = entry["cross_operational_records"][1]["operator_record"]
+    canonical = saved["transformation"]
+    saved["transformation"] = "Registro sintético distinto del catálogo actual."
+    text = format_proposal(entry)
+    assert f'Paso registrado en el cruce: {saved["transformation"]}' in text
+    assert "Paso del catálogo:" not in text
+    assert "Aplicación no verificada" in text
+    current = next(r for r in methods() if r["id"] == "OP-TRIZ-01")
+    assert current["operator_record"]["transformation"] == canonical

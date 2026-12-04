@@ -286,7 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tecnicas_parser.add_argument(
         "--entrada", default=None,
         help="JSON con parámetros canónicos (dimensions/components/...) y/o "
-             "documentos de evidencia para técnicas que los requieren",
+             "documentos de evidencia. T057 admite principle_numbers, p. ej. [23,3]",
     )
     tecnicas_parser.add_argument(
         "--desde-almacen", action="store_true",
