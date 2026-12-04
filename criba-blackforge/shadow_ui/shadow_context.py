@@ -474,8 +474,9 @@ class ShadowActionContext:
         self._bf_process = process
         process.start()
 
-    def _on_bf_finished(self, exit_code: int, exit_status: Any) -> None:
-        del exit_code, exit_status
+    def _on_bf_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        from criba.ui.actions import show_error
+
         process = self._bf_process
         self._bf_process = None
         if process is not None:
@@ -483,6 +484,18 @@ class ShadowActionContext:
         self.win.show()
         self.win.raise_()
         self.win.activateWindow()
+        banner = self.win.errorBanner
+        if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
+            message = (
+                f"BLACKFORGE terminó con código {exit_code}."
+                if exit_status == QProcess.ExitStatus.NormalExit
+                else "BLACKFORGE se cerró inesperadamente."
+            )
+            show_error(self.win, "BLACKFORGE", message)
+            banner._operation_key = "navBlackforge"
+        elif getattr(banner, "_operation_key", None) == "navBlackforge":
+            banner._operation_key = None
+            banner.hide()
 
     def _on_bf_error(self, error: Any) -> None:
         if error == QProcess.ProcessError.FailedToStart:

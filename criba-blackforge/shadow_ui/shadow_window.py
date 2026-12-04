@@ -326,17 +326,17 @@ def _paint_landscape(w: int, h: int) -> QPixmap:
         c.setAlphaF(alpha)
         p.setBrush(c)
         p.setPen(Qt.PenStyle.NoPen)
-        pts = [(0, h)]
+        pts: list[tuple[int, float]] = [(0, h)]
         for i in range(w + 1):
             y = h * y_off + math.sin(i * 0.015 + layer * 2.5) * h * 0.07 \
                 + math.sin(i * 0.004 + layer) * h * 0.04
             pts.append((i, y))
         pts.append((w, h))
         p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in pts]))
-    random.seed(7)
+    rng = random.Random(7)  # Rendering must not reseed other UI components.
     p.setPen(QColor(ACCENT))
     for _ in range(30):
-        x, y = random.randint(0, w), random.randint(int(h * 0.4), h - 2)
+        x, y = rng.randint(0, w), rng.randint(int(h * 0.4), h - 2)
         p.drawPoint(x, y)
     p.end()
     return pm
