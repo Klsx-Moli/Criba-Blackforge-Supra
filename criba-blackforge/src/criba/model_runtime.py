@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -208,7 +209,7 @@ def _http_json(
         ) from exc
     try:
         decoded = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ModelRuntimeError(
             "El runtime devolvió una respuesta que no es JSON."
         ) from exc
@@ -386,6 +387,33 @@ def _assert_requested_model(profile: ModelProfile, data: Mapping[str, Any]) -> N
     )
 
 
+def _comparable_gguf_path(value: object) -> str | None:
+    """Compare local absolute path declarations without opening reported paths."""
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        return None
+    if value.startswith(("//", "\\")) or any(ord(char) < 32 for char in value):
+        return None
+    path = Path(value)
+    if not path.is_absolute() or path.suffix.casefold() != ".gguf" or ".." in path.parts:
+        return None
+    return os.path.normcase(os.path.normpath(value))
+
+
+def _reports_different_gguf_path(profile: ModelProfile) -> bool:
+    expected = _comparable_gguf_path(profile.gguf_path.strip())
+    if expected is None:
+        return False
+    endpoint, _, _ = _local_endpoint(profile)
+    try:
+        metadata = _http_json(endpoint + "/props", timeout=1.0)
+    except ModelRuntimeError:
+        return False  # Compatible older servers do not always expose this metadata.
+    reported = _comparable_gguf_path(metadata.get("model_path"))
+    # Even on loopback the server may be in a container with a different
+    # filesystem. Treat this as a diagnostic, never as proof of file identity.
+    return reported is not None and reported != expected
+
+
 def _validated_runtime_status(profile: ModelProfile, *, start: bool) -> dict[str, Any]:
     """Return the same runtime snapshot used to validate the requested model."""
 
@@ -426,6 +454,8 @@ def test_model_profile(profile: ModelProfile, *, start: bool = True) -> str:
     backend = "Ollama" if profile.backend == "ollama" else "llama.cpp"
     summary = f"{backend} conectado · {profile.model} ({len(served)} disponible/s)"
     if profile.backend == "llama_cpp":
+        if _reports_different_gguf_path(profile):
+            return f"{summary} · el servidor declara una ruta distinta; GGUF no verificado"
         return f"{summary} · solo alias comprobado; GGUF no verificado"
     return summary
 

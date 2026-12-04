@@ -226,3 +226,45 @@ def test_model_test_button_displays_alias_not_loaded_gguf(app, tmp_path, monkeyp
     finally:
         dialog.close()
         app.processEvents()
+
+
+
+def test_model_dialog_displays_path_disagreement_without_disclosing_paths(
+    app, tmp_path, monkeypatch,
+):
+    from criba import model_runtime
+    from PySide6.QtTest import QTest
+
+    target = tmp_path / "synthetic-models.json"
+    selected = tmp_path / "chosen.gguf"
+    reported = tmp_path / "other.gguf"
+    monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(target))
+    calls = []
+
+    def fixture(url, *, timeout=2.0):
+        calls.append(url)
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "fixture-local"}]}
+        assert url == "http://127.0.0.1:8080/props"
+        return {"model_path": str(reported)}
+
+    monkeypatch.setattr(model_runtime, "_http_json", fixture)
+    dlg = ModelSettingsDialog()
+    try:
+        dlg.backend_combo.setCurrentIndex(dlg.backend_combo.findData("llama_cpp"))
+        dlg.gguf_edit.setText(str(selected))
+        dlg.model_edit.setText("fixture-local")
+        dlg.endpoint_edit.setText("http://127.0.0.1:8080")
+        dlg.test_button.click()
+        for _ in range(100):
+            if dlg.test_button.isEnabled() and "GGUF no verificado" in dlg.status_label.text():
+                break
+            QTest.qWait(20)
+        result = dlg.status_label.text()
+        assert "ruta distinta" in result and "GGUF no verificado" in result
+        assert str(selected) not in result and str(reported) not in result
+        assert calls == ["http://127.0.0.1:8080/v1/models", "http://127.0.0.1:8080/props"]
+        assert not target.exists()
+    finally:
+        dlg.close()
+        app.processEvents()
