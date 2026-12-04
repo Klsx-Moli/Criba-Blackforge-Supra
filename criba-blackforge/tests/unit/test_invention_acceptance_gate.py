@@ -174,9 +174,12 @@ def test_live_acceptance_disables_provider_retries_before_generation(monkeypatch
     )
     window.header = SimpleNamespace(problem_input=problem_input)
     window.topcards = SimpleNamespace(
-        btn_gen=SimpleNamespace(
+        btn_inv=SimpleNamespace(
             click=lambda: observed.append(os.environ.get("CRIBA_ACCEPTANCE_NO_RETRIES"))
-        )
+        ),
+        btn_gen=SimpleNamespace(
+            click=lambda: pytest.fail("the invention probe must click Invent, not Generate")
+        ),
     )
     probe = SimpleNamespace(mode="invention", window=window, fail=failures.append, stage="START")
 
