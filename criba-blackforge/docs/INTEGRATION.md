@@ -33,6 +33,14 @@ mediante `CRIBA_MODEL_CONFIG`.
 4. Pida una respuesta que nombre la corriente, separe hechos/inferencias/hipótesis y exponga incertidumbre.
 5. Si se obtiene evidencia posterior, llame a `record_decision` con uno de: `ADOPTAR`, `AMPLIAR PRUEBA`, `ABANDONAR`, `ARCHIVAR PARA RECOMBINAR`.
 
+   Para reintentar la misma solicitud por MCP o `POST /v1/decisions`, envíe
+   `idempotency_key` con el mismo identificador de operación (1–128 caracteres
+   ASCII: letras, dígitos, punto, guion, guion bajo o dos puntos; no use secretos).
+   La clave se limita a la sesión. El mismo contenido devuelve la decisión original;
+   reutilizar la clave con otro contenido es un conflicto (HTTP 409). Use otra
+   clave para una decisión nueva, aunque el contenido sea igual. Sin clave cada
+   llamada sigue creando una decisión.
+
 Ejemplo de gateway independiente de proveedor:
 
 ```python

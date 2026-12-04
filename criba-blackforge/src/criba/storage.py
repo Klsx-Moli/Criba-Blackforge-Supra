@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from collections.abc import Mapping, Sequence
@@ -20,6 +21,22 @@ from .constants import (
 from .invention_acceptance import exigir_entrada_interpretada
 
 SCHEMA_VERSION = 1
+_DECISION_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+class DecisionIdempotencyConflict(ValueError):
+    """The same session and retry key were used for a different decision."""
+
+
+def _decision_payload(status: object, evidence: object, note: object) -> str:
+    try:
+        return json.dumps(
+            [status, evidence, note], ensure_ascii=True, sort_keys=True, allow_nan=False
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "La decisión con clave de idempotencia requiere evidencia JSON válida."
+        ) from exc
 
 
 def _encode_combo_key(left: object, right: object) -> str:
@@ -346,14 +363,35 @@ class Storage:
         finally:
             con.close()
 
-    def record_decision(self, session_id: str, status: str, evidence: list[Any] | dict[str, Any], note: str = "") -> dict[str, Any]:
+    def record_decision(
+        self,
+        session_id: str,
+        status: str,
+        evidence: list[Any] | dict[str, Any],
+        note: str = "",
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         if status not in VALID_DECISIONS:
             raise ValueError("Estado de decisión inválido.")
         if not isinstance(evidence, (list, dict)):
             raise ValueError("evidence debe ser una lista o un objeto.")
 
+        request_payload = None
+        if idempotency_key is None:
+            decision_id = str(uuid.uuid4())
+        else:
+            if not isinstance(idempotency_key, str) or not _DECISION_KEY_PATTERN.fullmatch(
+                idempotency_key
+            ):
+                raise ValueError("Clave de idempotencia inválida.")
+            request_payload = _decision_payload(status, evidence, note)
+            # Stable per session and key, without storing the caller's raw key.
+            identity = json.dumps(["criba/storage/decision/v1", session_id, idempotency_key])
+            decision_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+            evidence = json.loads(request_payload)[1]
         entry: dict[str, Any] = {
-            "id": str(uuid.uuid4()),
+            "id": decision_id,
             "session_id": session_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": status,
@@ -376,6 +414,43 @@ class Storage:
                 existing = json.loads(row["evidence_json"])
                 if not isinstance(existing, list):
                     raise ValueError("evidence_json almacenado debe ser una lista.")
+                if request_payload is not None:
+                    prior = con.execute(
+                        "SELECT created_at, status, evidence_json, note FROM decisions "
+                        "WHERE session_id=? AND id=?",
+                        (session_id, decision_id),
+                    ).fetchone()
+                    if prior is not None:
+                        prior_evidence = json.loads(prior["evidence_json"])
+                        if _decision_payload(
+                            prior["status"], prior_evidence, prior["note"]
+                        ) != request_payload:
+                            raise DecisionIdempotencyConflict(
+                                "La clave de idempotencia ya se usó para otra decisión."
+                            )
+                        replay = {
+                            "id": decision_id,
+                            "session_id": session_id,
+                            "timestamp": prior["created_at"],
+                            "status": prior["status"],
+                            "evidence": prior_evidence,
+                            "note": prior["note"],
+                        }
+                        matches = [
+                            item for item in existing
+                            if isinstance(item, dict) and item.get("id") == decision_id
+                        ]
+                        if len(matches) != 1 or _decision_payload(
+                            matches[0].get("status"),
+                            matches[0].get("evidence"),
+                            matches[0].get("note"),
+                        ) != request_payload or (
+                            matches[0].get("timestamp"), matches[0].get("session_id")
+                        ) != (replay["timestamp"], session_id):
+                            raise ValueError(
+                                "La decisión almacenada no coincide con la evidencia de sesión."
+                            )
+                        return replay
                 updated = [*existing, entry]
                 con.execute(
                     "INSERT INTO decisions VALUES(?,?,?,?,?,?)",

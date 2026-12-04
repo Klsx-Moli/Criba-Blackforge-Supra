@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from .catalog import currents, methods
 from .constants import MAX_QUERY_CHARS, MAX_SUPPORTING_METHODS
 from .engine import activate, build_prompt
-from .storage import Storage
+from .storage import DecisionIdempotencyConflict, Storage
 from .version import __version__
 
 JsonObject = dict[str, Any]
@@ -175,10 +175,17 @@ class Handler(BaseHTTPRequestHandler):
                         _string(data, "status"),
                         _evidence(data),
                         _string(data, "note", "", allow_empty=True),
+                        idempotency_key=(
+                            _string(data, "idempotency_key")
+                            if data.get("idempotency_key") is not None
+                            else None
+                        ),
                     ),
                 )
                 return
             self._json(404, {"error": "Endpoint inexistente."})
+        except DecisionIdempotencyConflict as exc:
+            self._json(409, {"error": str(exc)})
         except (ValueError, TypeError, KeyError) as exc:
             self._json(400, {"error": str(exc)})
         except sqlite3.Error:
@@ -244,6 +251,7 @@ def create_app(database: DatabasePath = None) -> Any:
         status: str
         evidence: list[Any] | dict[str, Any] = Field(default_factory=list)
         note: str = ""
+        idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, strict=True)
 
     app = FastAPI(
         title="CRIBA Current Engine",
@@ -310,8 +318,11 @@ def create_app(database: DatabasePath = None) -> Any:
     def decision_endpoint(data: Decision) -> JsonObject:
         try:
             return Storage(database).record_decision(
-                data.session_id, data.status, data.evidence, data.note
+                data.session_id, data.status, data.evidence, data.note,
+                idempotency_key=data.idempotency_key,
             )
+        except DecisionIdempotencyConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
