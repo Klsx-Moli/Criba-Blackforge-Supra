@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -257,6 +258,41 @@ def _merge_graph_sources(existing: str | None, incoming: Any) -> str:
         ):
             raise ValueError("Invalid graph source document IDs")
     return _js(sorted(set(previous) | set(incoming)))
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate refresh report fields")
+    return values
+
+
+def read_refresh_report_for_startup(path: Path) -> dict[str, Any] | None:
+    """Bounded read of the latest audit, without creating or migrating a store."""
+    try:
+        if not path.is_file():
+            return None
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=0.1)) as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != DB_VERSION:
+                return None
+            deadline = time.monotonic() + 0.1
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            row = conn.execute(
+                "SELECT cache_key, CASE WHEN length(CAST(payload AS BLOB)) <= 262144 "
+                "THEN payload END FROM intel_cache WHERE cache_key LIKE 'refresh:%' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        payload = (
+            json.loads(row[1], object_pairs_hook=_unique_json_fields) if row and row[1] else None
+        )
+        run_id = payload.get("run_id") if isinstance(payload, dict) else None
+        if isinstance(run_id, str) and row[0] == "refresh:" + run_id:
+            return payload
+    except (OSError, sqlite3.Error, RecursionError, ValueError, TypeError):
+        # If history is damaged, missing or busy, leave freshness unknown.
+        pass
+    return None
 
 
 class IntelligenceStore:

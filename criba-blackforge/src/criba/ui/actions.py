@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import traceback
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from threading import Event
 from typing import Any
 
@@ -1240,7 +1241,7 @@ def _on_sources_updated(win: Any, report: dict[str, Any]) -> None:
     totals = report["totals"]
     status = report.get("state", "error" if totals["errores"] else "success")
     if status == "success" and report.get("network_acquisition", False):
-        win.sources_updated_at = datetime.now()
+        win.sources_updated_at = datetime.now(UTC)
     win.nav["navRed"].set_state("done" if status == "success" else "error")
     panel = r.get("sourcesProgress")
     if panel is not None:
@@ -1259,6 +1260,65 @@ def _on_sources_updated(win: Any, report: dict[str, Any]) -> None:
         _activity(win, "orange", "Ninguna fuente respondió: ver errores en win.sources_report")
     refresh_sources_freshness(win)
     _restore_buttons_after_op(win)
+
+
+def _source_history_status(
+    report: Any, *, now: datetime,
+) -> tuple[dict[str, Any], datetime | None] | None:
+    """Return only the fields needed to render a verified historical status."""
+    if not isinstance(report, dict) or report.get("report_persisted") is not True:
+        return None
+    state = report.get("state")
+    network = report.get("network_acquisition")
+    offline = report.get("offline")
+    run_id = report.get("run_id")
+    totals = report.get("totals")
+    value = report.get("generated_at")
+    if (
+        state not in ("success", "partial", "error", "cancelled")
+        or type(network) is not bool
+        or type(offline) is not bool
+        or (offline and network)
+        or not isinstance(run_id, str)
+        or re.fullmatch(r"[a-f0-9]{32}", run_id) is None
+        or not isinstance(totals, dict)
+        or not isinstance(value, str)
+        or len(value) != 20
+    ):
+        return None
+    sent = totals.get("network_queries")
+    cached = totals.get("cached_queries")
+    errors = totals.get("errores")
+    if (
+        any(type(count) is not int or count < 0 for count in (sent, cached, errors))
+        or network != (sent > 0)
+    ):
+        return None
+    if state == "success" and (
+        errors or report.get("persisted") is not True or not (network or cached)
+    ):
+        return None
+    try:
+        stamp = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    if stamp > now:
+        return None
+    return {"state": state, "network_acquisition": network}, (
+        stamp if state == "success" and network else None
+    )
+
+
+def restore_sources_freshness(win: Any) -> None:
+    """Rehydrate the footer only; no queries, notifications or new timestamps."""
+    from ..intelligence.storage.store import read_refresh_report_for_startup
+    from ..profile_paths import profile_root
+
+    report = read_refresh_report_for_startup(profile_root() / "intelligence.sqlite3")
+    result = _source_history_status(report, now=datetime.now(UTC))
+    if result is not None:
+        win.sources_report, win.sources_updated_at = result
+    refresh_sources_freshness(win)
 
 
 def refresh_sources_freshness(win: Any) -> None:
@@ -1282,12 +1342,14 @@ def refresh_sources_freshness(win: Any) -> None:
         seg.set_freshness("warn")
         r["staleBand"].show()
         return
-    if win.sources_updated_at is None:
-        seg.set_value("Sin actualizar")
+    stamp = win.sources_updated_at
+    elapsed = (datetime.now(stamp.tzinfo) - stamp).total_seconds() if stamp else None
+    if elapsed is None or elapsed < 0:
+        seg.set_value(t("shadow.sin_actualizar.plain"))
         seg.set_freshness("stale")
         r["staleBand"].show()
         return
-    mins = int((datetime.now() - win.sources_updated_at).total_seconds() // 60)
+    mins = int(elapsed // 60)
     if mins < 60:
         seg.set_value(f"Hace {mins} min")
         seg.set_freshness("ok")

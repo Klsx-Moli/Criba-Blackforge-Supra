@@ -415,7 +415,7 @@ class ShadowActionContext:
             "navBlackforge": True,
             "navSupra": True,
         })
-        _actions.refresh_sources_freshness(self.win)
+        _actions.restore_sources_freshness(self.win)
 
     def sync_problem_input(self, value: str) -> None:
         """Efecto lateral real: el problema definido aparece en el input."""
