@@ -113,7 +113,46 @@ def test_artifact_digest_exact_identity_and_scope(tmp_path):
         gate._artifact_digest(tmp_path, PROJECT)
 
 
-@pytest.mark.parametrize('fault', ['copy', 'artifact_changed', 'exe_changed', 'bad_receipt', 'none'])
+def _source_fixture(home, png, fault):
+    """Simulate only the frozen process. Verify its real SQLite output outside it."""
+    from contextlib import closing
+
+    from criba.intelligence.refresh import refresh_sources
+    from criba.intelligence.storage.store import IntelligenceStore
+
+    with closing(IntelligenceStore(home / "intelligence.sqlite3")) as store:
+        report = refresh_sources([gate._SOURCE_FIXTURE_QUERY], offline=True, store=store)
+        assert report["state"] == "partial" and report["totals"]["http_requests"] == 0
+        if fault in {"source_doc_missing", "source_report_missing"}:
+            with store._conn:
+                if fault == "source_doc_missing":
+                    store._conn.execute("DELETE FROM intel_documents WHERE source_id='crossref'")
+                else:
+                    store._conn.execute("DELETE FROM intel_cache WHERE cache_key LIKE 'refresh:%'")
+
+    folder = home / "bundle-verification"
+    folder.mkdir()
+    (folder / "shadow-sources-cache-only.png").write_bytes(png)
+    return {
+        "mode": "sources", "status": "BUNDLED_SOURCES_PASS", "actual_exit_code": 0,
+        "visible_partial": True, "transport": "CACHE_ONLY_WITH_EGRESS_TRIPWIRE",
+        "transport_attempts": int(fault == "source_egress"),
+        "run_id": report["run_id"],
+        "image_cache-only": {
+            "bytes": len(png), "sha256": hashlib.sha256(png).hexdigest(),
+            "width": 900, "height": 600, "sampled_distinct_colors": 31,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    'fault',
+    [
+        'copy', 'artifact_changed', 'exe_changed', 'exe_changed_after_journey', 'bad_receipt',
+        'source_doc_missing', 'source_report_missing', 'source_egress',
+        'exe_changed_after_sources', 'none',
+    ],
+)
 def test_main_integration_failure_cannot_leave_pass(monkeypatch, tmp_path, png, fault):
     exe = tmp_path/'CribaShadow.exe'
     exe.write_bytes(b'synthetic executable fixture, never executed')
@@ -124,14 +163,29 @@ def test_main_integration_failure_cannot_leave_pass(monkeypatch, tmp_path, png, 
         name = 'nt'
         def __getattr__(self, name): return getattr(__import__('os'), name)
     monkeypatch.setattr(gate, 'os', LocalOS())
-    state = {}
+    monkeypatch.delenv("CRIBA_IIE_EXTRA_SOURCES", raising=False)
+    from criba.intelligence.sources.transport import Transport
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("The orchestration fixture may not use live sources")
+
+    monkeypatch.setattr(Transport, "_real_sender", unexpected_network)
+    state = {"phases": []}
     def launch(exe_path, home, mode, **kwargs):
+        state["phases"].append(mode)
+        if mode == "sources":
+            evidence = _source_fixture(home, png, fault)
+            if fault == "exe_changed_after_sources":
+                exe_path.write_bytes(b"synthetic changed fixture bytes")
+            return evidence
         if mode == 'journey':
             path = _artifact(home)
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             folder = home/'bundle-verification'
             folder.mkdir()
             state['reports'] = _fixture(folder, png, artifact_sha=digest)
+            if fault == "exe_changed_after_journey":
+                exe_path.write_bytes(b"synthetic changed fixture bytes")
             return state['reports'][0]
         if fault == 'artifact_changed':
             path = home/'supra_state'/f'{PROJECT}.json'
@@ -148,3 +202,16 @@ def test_main_integration_failure_cannot_leave_pass(monkeypatch, tmp_path, png, 
     assert (code == 0) is (fault == 'none')
     assert (result['status'] == 'BUNDLED_E2E_PASS') is (fault == 'none')
     assert result['bundle_real_qt_callbacks'] is (fault == 'none')
+    expected_phases = ["journey"]
+    if fault != "exe_changed_after_journey":
+        expected_phases.append("restore")
+    if fault in {
+        "source_doc_missing", "source_report_missing", "source_egress",
+        "exe_changed_after_sources", "none",
+    }:
+        expected_phases.append("sources")
+    assert state["phases"] == expected_phases
+    if fault == "none":
+        assert result["sources"]["status"] == "BUNDLED_SOURCES_PASS"
+        assert result["sources"]["durable_evidence_verified"] is True
+        assert result["sources"]["source_network_requests"] == 0

@@ -42,6 +42,11 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _require_exe_digest(path: Path, expected: str) -> None:
+    if _file_sha256(path) != expected:
+        raise RuntimeError("EXE bytes changed during acceptance")
+
+
 def _artifact_digest(home: Path, project_id: str) -> str:
     if not isinstance(project_id, str) or _PROJECT_ID.fullmatch(project_id) is None:
         raise ValueError("Invalid acceptance project identity")
@@ -310,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
                 result["journey"] = journey
                 if journey.get("status") == "BUNDLED_JOURNEY_PASS":
                     before_restore = _artifact_digest(home, journey["project_id"])
+                    _require_exe_digest(args.exe, exe_sha256)
                     restore = _launch(args.exe, home, "restore", expected=journey["project_id"])
                     result["restore"] = restore
                     after_restore = _artifact_digest(home, journey["project_id"])
@@ -331,10 +337,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = summarize(journey, restore, artifact_dir=args.artifacts,
                                    artifact_sha256=durable_digest)
             if result["status"] == "BUNDLED_E2E_PASS":
+                _require_exe_digest(args.exe, exe_sha256)
                 result["sources"] = _verify_frozen_sources(args.exe, args.artifacts)
-            final_exe_sha256 = _file_sha256(args.exe)
-            if exe_sha256 != final_exe_sha256:
-                raise RuntimeError("EXE bytes changed during acceptance")
+            _require_exe_digest(args.exe, exe_sha256)
             result["exe_sha256"] = exe_sha256
     except (
         RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error,
