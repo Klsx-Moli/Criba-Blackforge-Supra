@@ -1,8 +1,8 @@
 {
   "base_head": "f36f8c2ae9fc9346546f8aee44151e7dd7ca8d6a",
   "fencing_epoch": 122,
-  "heartbeat_utc": "2026-12-04T22:44:37.476368+00:00",
-  "lease_utc": "2026-12-04T22:47:37.476368+00:00",
+  "heartbeat_utc": "2026-12-04T22:45:27.698194+00:00",
+  "lease_utc": "2026-12-04T22:48:27.698194+00:00",
   "mode": "caes-supervised",
   "run_id": "3fa870365d7f489b86852a3f24cf5644",
   "schema": 1,
