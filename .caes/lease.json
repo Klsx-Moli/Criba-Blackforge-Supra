@@ -1,10 +1,10 @@
 {
   "base_head": "c88743d3ef356b44003bd5c27b631f45d18a6507",
   "fencing_epoch": 81,
-  "heartbeat_utc": "2026-12-04T05:06:00.999Z",
-  "lease_utc": "2026-12-04T05:09:00.999Z",
+  "heartbeat_utc": "2026-12-04T05:07:05.181Z",
+  "lease_utc": "2026-12-04T05:10:05.181Z",
   "mode": "caes-supervised",
   "run_id": "1a23f6dc13018af92fbed889",
   "schema": 1,
-  "state": "RUNNING"
+  "state": "COMPLETED"
 }
