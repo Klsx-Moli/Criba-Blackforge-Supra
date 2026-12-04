@@ -14,8 +14,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -92,7 +94,38 @@ _SEMANTIC_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_STARTED_SERVERS: dict[str, subprocess.Popen[bytes]] = {}
+@dataclass(frozen=True)
+class _StartedServer:
+    process: subprocess.Popen[bytes]
+    gguf: Path
+
+
+_STARTED_SERVERS: dict[int, _StartedServer] = {}
+_SERVERS_LOCK = threading.Lock()
+
+
+def _configured_gguf(profile: ModelProfile) -> Path:
+    try:
+        # Resolve the selected path, never a path claimed by an HTTP response.
+        return Path(profile.gguf_path).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ModelRuntimeError("No se pudo resolver el archivo GGUF configurado.") from exc
+
+
+def _live_server(profile: ModelProfile, port: int) -> _StartedServer | None:
+    # Called with _SERVERS_LOCK held. Both local hostnames share the bind port.
+    entry = _STARTED_SERVERS.get(port)
+    if entry is None:
+        return None
+    if entry.process.poll() is not None:
+        del _STARTED_SERVERS[port]
+        return None
+    if profile.gguf_path.strip() and entry.gguf != _configured_gguf(profile):
+        raise ModelRuntimeError(
+            "El puerto está ocupado por un llama-server iniciado con otro archivo GGUF. "
+            "Cierra el runtime anterior o configura otro puerto."
+        )
+    return entry
 
 
 def _terminate_process(process: subprocess.Popen[bytes]) -> None:
@@ -240,13 +273,12 @@ def _loopback_server_address(endpoint: str) -> tuple[str, int]:
 
 
 def _start_llama_server(profile: ModelProfile) -> None:
-    if profile.id in _STARTED_SERVERS:
-        process = _STARTED_SERVERS[profile.id]
-        if process.poll() is None:
+    host, port = _loopback_server_address(profile.endpoint)
+    with _SERVERS_LOCK:
+        if _live_server(profile, port) is not None:
             return
-        _STARTED_SERVERS.pop(profile.id, None)
 
-    gguf = Path(profile.gguf_path).expanduser()
+    gguf = _configured_gguf(profile)
     if gguf.suffix.casefold() != ".gguf" or not gguf.is_file():
         raise ModelRuntimeError("Selecciona un archivo de modelo .gguf existente.")
 
@@ -257,7 +289,6 @@ def _start_llama_server(profile: ModelProfile) -> None:
             "No se encontró llama-server.exe. Selecciónalo en Modelos IA."
         )
 
-    host, port = _loopback_server_address(profile.endpoint)
     command = [
         str(server),
         "-m",
@@ -279,18 +310,21 @@ def _start_llama_server(profile: ModelProfile) -> None:
     creation_flags = 0
     if sys.platform == "win32":
         creation_flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    try:
-        process = subprocess.Popen(
-            command,
-            cwd=str(server.parent),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-        )
-    except OSError as exc:
-        raise ModelRuntimeError(f"No se pudo iniciar llama-server: {exc}") from exc
-    _STARTED_SERVERS[profile.id] = process
+    with _SERVERS_LOCK:
+        if _live_server(profile, port) is not None:
+            return
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(server.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+        except OSError as exc:
+            raise ModelRuntimeError(f"No se pudo iniciar llama-server: {exc}") from exc
+        _STARTED_SERVERS[port] = entry = _StartedServer(process, gguf)
 
     try:
         deadline = time.monotonic() + 75.0
@@ -305,8 +339,10 @@ def _start_llama_server(profile: ModelProfile) -> None:
             time.sleep(0.35)
         raise ModelRuntimeError("llama-server no quedó listo antes del tiempo límite.")
     except Exception:
-        _STARTED_SERVERS.pop(profile.id, None)
         _terminate_process(process)
+        with _SERVERS_LOCK:
+            if _STARTED_SERVERS.get(port) is entry:
+                del _STARTED_SERVERS[port]
         raise
 
 
@@ -355,22 +391,26 @@ def _validated_runtime_status(profile: ModelProfile, *, start: bool) -> dict[str
 
     if not profile.model.strip():
         raise ModelRuntimeError("Indica el nombre o alias del modelo.")
-    _local_endpoint(profile)
+    _, _, port = _local_endpoint(profile)
+    if profile.backend == "llama_cpp":
+        with _SERVERS_LOCK:
+            _live_server(profile, port)
     try:
         status = _runtime_status(profile)
     except ModelRuntimeError:
         status = None
-    if status is not None:
-        _assert_requested_model(profile, status)
-        return status
-    if profile.backend == "llama_cpp" and profile.auto_start and start:
+    if status is None:
+        if profile.backend != "llama_cpp" or not (profile.auto_start and start):
+            raise ModelRuntimeError(
+                f"El backend {profile.backend} no responde en {profile.endpoint}."
+            )
         _start_llama_server(profile)
         status = _runtime_status(profile, timeout=5.0)
-        _assert_requested_model(profile, status)
-        return status
-    raise ModelRuntimeError(
-        f"El backend {profile.backend} no está disponible en {profile.endpoint}."
-    )
+    if profile.backend == "llama_cpp":
+        with _SERVERS_LOCK:
+            _live_server(profile, port)
+    _assert_requested_model(profile, status)
+    return status
 
 
 def ensure_profile_available(profile: ModelProfile, *, start: bool = True) -> None:
@@ -384,7 +424,10 @@ def test_model_profile(profile: ModelProfile, *, start: bool = True) -> str:
     data = _validated_runtime_status(profile, start=start)
     served = _served_model_ids(profile, data)
     backend = "Ollama" if profile.backend == "ollama" else "llama.cpp"
-    return f"{backend} conectado · {profile.model} ({len(served)} disponible/s)"
+    summary = f"{backend} conectado · {profile.model} ({len(served)} disponible/s)"
+    if profile.backend == "llama_cpp":
+        return f"{summary} · solo alias comprobado; GGUF no verificado"
+    return summary
 
 
 def _reasoning_instruction(level: str) -> str:
@@ -839,9 +882,11 @@ def enhance_criba_packet(
 
 
 def _stop_started_servers() -> None:
-    for process in list(_STARTED_SERVERS.values()):
-        _terminate_process(process)
-    _STARTED_SERVERS.clear()
+    with _SERVERS_LOCK:
+        entries = list(_STARTED_SERVERS.values())
+        _STARTED_SERVERS.clear()
+    for entry in entries:
+        _terminate_process(entry.process)
 
 
 atexit.register(_stop_started_servers)

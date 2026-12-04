@@ -11,14 +11,16 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
-
 from criba.model_config import (  # noqa: E402
-    ModelProfile, default_model_settings, save_model_settings,
+    ModelProfile,
+    default_model_settings,
+    save_model_settings,
 )
 from criba.ui.model_settings_dialog import (  # noqa: E402
-    ModelSettingsDialog, _read_shared_settings_snapshot,
+    ModelSettingsDialog,
+    _read_shared_settings_snapshot,
 )
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -197,6 +199,30 @@ def test_dialog_edits_captured_bytes_not_a_second_disk_read(
         assert dialog.result() != dialog.DialogCode.Accepted
         assert warnings
         assert target.read_bytes() != captured_bytes
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_model_test_button_displays_alias_not_loaded_gguf(app, tmp_path, monkeypatch):
+    from time import monotonic, sleep
+
+    from criba import model_runtime
+
+    monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "models.json"))
+    monkeypatch.setattr(
+        model_runtime, "_runtime_status",
+        lambda *_a, **_kw: {"data": [{"id": "criba-local"}]},
+    )
+    dialog = ModelSettingsDialog()
+    try:
+        dialog.test_button.click()
+        deadline = monotonic() + 4
+        while not dialog.test_button.isEnabled() and monotonic() < deadline:
+            app.processEvents()
+            sleep(0.01)
+        assert dialog.test_button.isEnabled()
+        assert "solo alias comprobado; GGUF no verificado" in dialog.status_label.text()
     finally:
         dialog.close()
         app.processEvents()
