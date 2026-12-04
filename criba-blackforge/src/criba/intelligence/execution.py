@@ -376,7 +376,20 @@ def execute_technique(
             "usar la API Python del operador"
         )
     operator_ref, adapt = adapter
-    if technique_id == "T057" and params is not None and "principle_numbers" in params:
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    if technique_id == "T057" and params is not None and "tradeoff" in params:
+        tradeoff = params["tradeoff"]
+        if not isinstance(tradeoff, Mapping) or tradeoff.keys() != {"improve", "protect"}:
+            raise ValueError("tradeoff debe declarar exactamente improve y protect")
+        operator_ref = "criba.intelligence.invention.triz.prepare_declared_tradeoff"
+        args, kwargs = (), {
+            "problem": problem,
+            "improve": tradeoff["improve"],
+            "protect": tradeoff["protect"],
+            "principle_numbers": params.get("principle_numbers"),
+        }
+    elif technique_id == "T057" and params is not None and "principle_numbers" in params:
         operator_ref = "criba.intelligence.invention.triz.prepare_triz_selection"
         args, kwargs = (problem or "", params["principle_numbers"]), {}
     else:

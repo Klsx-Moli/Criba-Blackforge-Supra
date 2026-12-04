@@ -286,7 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     tecnicas_parser.add_argument(
         "--entrada", default=None,
         help="JSON con parámetros canónicos (dimensions/components/...) y/o "
-             "documentos de evidencia. T057 admite principle_numbers, p. ej. [23,3]",
+             "documentos de evidencia. T057 admite principle_numbers, p. ej. [23,3], "
+             "y tradeoff manual con improve/protect (sin detección ni matriz)",
     )
     tecnicas_parser.add_argument(
         "--desde-almacen", action="store_true",
@@ -611,7 +612,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         return 2
                     payload = _json.loads(entry_path.read_text(encoding="utf-8"))
                     if isinstance(payload, dict):
-                        params = payload.get("params") or {k: v for k, v in payload.items() if k != "documents"}
+                        if "params" in payload:
+                            supplied = payload["params"]
+                            if not isinstance(supplied, dict):
+                                print("Error: params debe ser un objeto JSON", file=sys.stderr)
+                                return 2
+                            params = supplied
+                        else:
+                            params = {k: v for k, v in payload.items() if k != "documents"}
                         documents = [document_from_dict(d) for d in payload.get("documents", [])]
                     elif isinstance(payload, list):
                         documents = [document_from_dict(d) for d in payload]

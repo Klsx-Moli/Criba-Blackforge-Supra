@@ -387,7 +387,10 @@ def show_tecnicas(win: Any) -> None:
     params_txt.setPlaceholderText(
         'Parámetros canónicos JSON (opcional), p. ej.\n'
         '{"dimensions": {"a": ["x", "y"], "b": ["1", "2"]}}\n'
-        'TRIZ (T057): {"principle_numbers": [23, 3]}')
+        'TRIZ (T057): {"principle_numbers": [23, 3]}\n'
+        'Contrapartida manual (sin detección ni matriz):\n'
+        '{"principle_numbers":[23,3],"tradeoff":'
+        '{"improve":"Reducir peso","protect":"Conservar rigidez"}}')
     params_txt.setMaximumHeight(90)
     btn = QPushButton("Ejecutar técnica")
     btn.setObjectName("primary")
@@ -402,10 +405,14 @@ def show_tecnicas(win: Any) -> None:
         raw = params_txt.toPlainText().strip()
         if raw:
             try:
-                params = _json.loads(raw)
+                parsed = _json.loads(raw)
             except ValueError as exc:
                 out.setPlainText(f"Error: params JSON inválido — {exc}")
                 return
+            if not isinstance(parsed, dict):
+                out.setPlainText("Error: los parámetros deben ser un objeto JSON")
+                return
+            params = parsed
         try:
             outcome = execute_technique(
                 registry, tid, problema.text().strip(), params=params)

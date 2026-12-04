@@ -194,6 +194,68 @@ def prepare_triz_selection(problem: str, principle_numbers: object) -> list[Triz
     ]
 
 
+class TrizTradeoffPrompt(TypedDict):
+    number: int
+    prompt: str
+
+
+class TrizDeclaredTradeoff(TypedDict):
+    problem: str
+    improve: str
+    protect: str
+    input_status: str
+    selection_source: str
+    validation: str
+    matrix_available: bool
+    prompts: list[TrizTradeoffPrompt]
+
+
+def _tradeoff_text(value: object, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= limit:
+        raise ValueError(f"{field} debe contener entre 1 y {limit} caracteres")
+    normalized = " ".join(value.split())
+    if not normalized or not normalized.isprintable():
+        raise ValueError(f"{field} debe contener texto visible")
+    return normalized
+
+
+def prepare_declared_tradeoff(
+    *, problem: object, improve: object, protect: object, principle_numbers: object
+) -> TrizDeclaredTradeoff:
+    """Prepare questions for an explicitly declared tradeoff.
+
+    This neither mines contradictions from text nor checks that one exists.
+    Principle choice and its order remain the caller's, not a matrix result.
+    """
+    context = _tradeoff_text(problem, "problem", 2000)
+    target = _tradeoff_text(improve, "improve", 500)
+    safeguard = _tradeoff_text(protect, "protect", 500)
+    if target.casefold() == safeguard.casefold():
+        raise ValueError("improve y protect deben describir condiciones distintas")
+    selected = prepare_triz_selection(context, principle_numbers)
+    return {
+        "problem": context,
+        "improve": target,
+        "protect": safeguard,
+        "input_status": "USER_DECLARED_UNVERIFIED",
+        "selection_source": "CALLER",
+        "validation": "NOT_VERIFIED",
+        "matrix_available": CONTRADICTION_MATRIX_AVAILABLE,
+        "prompts": [
+            {
+                "number": row["number"],
+                "prompt": (
+                    f"{row['prompt']} Objetivo de mejora: {target}. "
+                    f"Condición a preservar: {safeguard}. "
+                    "Mide ambos por separado antes y después; "
+                    "rechaza la hipótesis si no se preserva la condición."
+                ),
+            }
+            for row in selected
+        ],
+    }
+
+
 class CatalogTrizTrace(TypedDict):
     operator_id: str
     catalog_transformation: str
