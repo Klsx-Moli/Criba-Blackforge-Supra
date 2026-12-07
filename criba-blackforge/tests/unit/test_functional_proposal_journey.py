@@ -79,7 +79,7 @@ def test_shadow_labels_show_configured_cloud_model_without_claiming_connection(
     win = ShadowWindow(database=str(tmp_path / "labels.sqlite3"))
     try:
         assert win.topcards.interpreter_selector.currentData() is None
-        assert "Cargar modelo" in win.topcards.interpreter_selector.itemText(0)
+        assert win.topcards.interpreter_selector.itemText(0) == "Sin modelo seleccionado"
         assert "Cargar modelo" in win.header.model_btn.text()
         assert "Cargar modelo" in win.footer.model_block._title_label.text()
         assert "fixture/selected-model:free" not in win.header.model_btn.text()

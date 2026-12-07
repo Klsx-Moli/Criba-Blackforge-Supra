@@ -65,7 +65,7 @@ def win(app, tmp_path, monkeypatch):
 def test_default_never_chooses_stale_cloud_model(win):
     selector = win.topcards.interpreter_selector
     assert selector.currentData() is None
-    assert selector.currentText() == "Cargar modelo"
+    assert selector.currentText() == "Sin modelo seleccionado"
     assert "Cargar modelo" in win.header.model_btn.text()
     assert selector.count() == 8
 

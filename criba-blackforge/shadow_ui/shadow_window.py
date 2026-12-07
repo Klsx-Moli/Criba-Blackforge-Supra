@@ -895,7 +895,7 @@ class TopCardsWidget(QWidget):
         self.interpreter_selector.setAccessibleName(_t("model.interpreter"))
         # F29: no auto-select a stale, paid or otherwise unavailable model.
         # Provider lists are retrieved by explicit operator action, GET-only.
-        self.interpreter_selector.addItem("Cargar modelo", None)
+        self.interpreter_selector.addItem(_t("model.interpreter.none"), None)
         source_labels = {
             "source:hermes-free": "model.hermes.free",
             "source:hermes": "model.hermes.all",
@@ -918,7 +918,13 @@ class TopCardsWidget(QWidget):
         self.catalog_search = QPushButton()
         self.catalog_search.setIcon(QIcon(_icon_pixmap("search", 16)))
         self.catalog_search.setFixedSize(32, 32)
+        self.gguf_button = QPushButton("GGUF…")
+        self.gguf_button.setObjectName("generationLoadGguf")
+        self.gguf_button.clicked.connect(win.header._open_modelos)
         def refresh_source_strings() -> None:
+            self.interpreter_selector.setItemText(0, _t("model.interpreter.none"))
+            self.gguf_button.setAccessibleName(_t("model.gguf.open"))
+            self.gguf_button.setToolTip(_t("model.gguf.open.hint"))
             self.catalog_search.setAccessibleName(_t("model.search"))
             self.catalog_search.setToolTip(_t("model.search.hint"))
             self.interpreter_selector.setAccessibleName(_t("model.interpreter"))
@@ -941,6 +947,7 @@ class TopCardsWidget(QWidget):
         self.catalog_search.setEnabled(False)
         self.catalog_search.clicked.connect(lambda: actions.on_search_interpreter_catalog(win))
         selector_row.addWidget(self.catalog_search)
+        selector_row.addWidget(self.gguf_button)
         l2.addLayout(selector_row)
 
         controls_row = QHBoxLayout()
