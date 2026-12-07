@@ -68,6 +68,9 @@ def _free_catalog_price(provider: str, model: str, raw: object, *, v2: bool) -> 
     def rate(tier: object) -> bool:
         if not isinstance(tier, dict) or not {"input", "output"} <= tier.keys():
             return False
+        cache = tier.get("cache")
+        if v2 and (not isinstance(cache, dict) or set(cache) != {"read", "write"}):
+            return False
         for key, value in tier.items():
             if key == "tier" and v2:
                 if (not isinstance(value, dict) or value.get("type") != "context"
@@ -83,8 +86,11 @@ def _free_catalog_price(provider: str, model: str, raw: object, *, v2: bool) -> 
         return True
 
     if v2:
-        return (isinstance(raw, list) and 0 < len(raw) <= 64
-                and all(rate(tier) for tier in raw))
+        return (
+            isinstance(raw, list) and 0 < len(raw) <= 64
+            and all(rate(tier) for tier in raw)
+            and any("tier" not in tier for tier in raw)
+        )
     return rate(raw)
 
 

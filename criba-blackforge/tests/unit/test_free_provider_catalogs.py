@@ -37,6 +37,10 @@ def test_opencode_v2_requires_every_context_tier_zero_and_safe_alias():
         {"id": "unknown-free", "enabled": True, "providerID": "opencode", "cost": []},
         {"id": "paid-tier-free", "enabled": True, "providerID": "opencode",
          "cost": [free, free | {"output": 1, "tier": {"type": "context", "size": 20}}]},
+        {"id": "without-base-free", "enabled": True, "providerID": "opencode",
+         "cost": [free | {"tier": {"type": "context", "size": 20}}]},
+        {"id": "unknown-cache-free", "enabled": True, "providerID": "opencode",
+         "cost": [free | {"cache": {"read": 0}}]},
         {"id": "disabled-free", "enabled": False, "providerID": "opencode", "cost": [free]},
     ]}
     rows = parse_opencode_v2(provider, models)
