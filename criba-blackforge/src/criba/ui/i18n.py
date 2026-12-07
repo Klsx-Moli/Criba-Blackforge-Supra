@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 _STRINGS: dict[str, dict[str, str]] = {
     "es": {
+        "shadow.top_controls": "Controles superiores de Shadow",
         "model.opencode.free": "OpenCode · Solo gratis",
         "model.openrouter.free": "OpenRouter · Solo gratis",
         "model.opencode.hint": "Solo referencias gratuitas de OpenCode con coste 0/0 declarado. No verifica cuenta ni ejecuta modelos.",
@@ -279,6 +280,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         'dossier.local.UNKNOWN': 'Estado local no declarado.',
     },
     "en": {
+        "shadow.top_controls": "Shadow top controls",
         "model.opencode.free": "OpenCode · Free only",
         "model.openrouter.free": "OpenRouter · Free only",
         "model.opencode.hint": "Only OpenCode free references with advertised zero prices. Does not verify accounts or run models.",

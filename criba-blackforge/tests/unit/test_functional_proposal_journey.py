@@ -101,7 +101,7 @@ def test_shadow_model_selection_updates_all_labels(qapp, tmp_path, monkeypatch):
         index = selector.count() - 1
         selector.setCurrentIndex(index)
         qapp.processEvents()
-        assert model in win.header.model_btn.text()
+        assert model in win.header.model_btn.toolTip()
         assert model in win.footer.model_block._title_label.text()
         assert model in win.topcards.interpreter_status.text()
     finally:

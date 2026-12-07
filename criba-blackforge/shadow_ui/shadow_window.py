@@ -772,7 +772,10 @@ class HeaderWidget(QWidget):
             "  Cargar modelo" if label == "Cargar modelo" else
             self.model_btn.fontMetrics().elidedText(display, Qt.TextElideMode.ElideRight, 205)
         )
-        self.model_btn.setToolTip(f"Cargar un archivo GGUF · Selección actual: {label}")
+        self.model_btn.setToolTip(
+            f"Cargar un archivo GGUF · Selección actual: {label} · "
+            "La disponibilidad se comprueba al generar."
+        )
 
     def _open_modelos(self) -> None:
         """Load a GGUF file; online/local catalogs remain in Generación."""
@@ -1881,7 +1884,22 @@ class ShadowWindow(QMainWindow):
         self.header = HeaderWidget(self)
         right_lay.addWidget(self.header)
         self.topcards = TopCardsWidget(self)
-        right_lay.addWidget(self.topcards)
+        if self._compact_layout:
+            # At 125% with a taskbar the three control cards can consume almost
+            # all the desktop. Keep the results visible, with keyboard/scroll
+            # access to the rest of the controls instead of clipping them.
+            topcards_scroll = QScrollArea()
+            topcards_scroll.setObjectName("shadowTopControlsScroll")
+            topcards_scroll.setAccessibleName(_t("shadow.top_controls"))
+            bind_callback(lambda: topcards_scroll.setAccessibleName(_t("shadow.top_controls")))
+            topcards_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            topcards_scroll.setWidgetResizable(True)
+            topcards_scroll.setFixedHeight(min(300, max(170, height - 343)))
+            topcards_scroll.setWidget(self.topcards)
+            self.topcards_scroll = topcards_scroll
+            right_lay.addWidget(topcards_scroll)
+        else:
+            right_lay.addWidget(self.topcards)
 
         content_splitter = QSplitter(Qt.Orientation.Horizontal)
         center_scroll = QScrollArea()

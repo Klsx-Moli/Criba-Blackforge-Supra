@@ -92,3 +92,35 @@ def test_accepted_result_reveals_real_shadow_viewports(qapp, tmp_path, monkeypat
     finally:
         win.close()
         qapp.processEvents()
+
+
+def test_compact_125_percent_preserves_result_space_and_scrollable_controls(
+    qapp, tmp_path, monkeypatch
+):
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QGuiApplication
+
+    class Screen:
+        def availableGeometry(self):
+            return QRect(0, 0, 1093, 614)
+
+    monkeypatch.setattr(QGuiApplication, "primaryScreen", lambda: Screen())
+    # QApplication remains offscreen; this explicitly exercises the product's
+    # compact desktop branch with logical pixels and no real desktop dependency.
+    monkeypatch.setenv("QT_QPA_PLATFORM", "compact-fixture")
+    monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "models.json"))
+    win = ShadowWindow(database=str(tmp_path / "compact.sqlite3"))
+    try:
+        win.show()
+        qapp.processEvents()
+        assert win.topcards_scroll.widget() is win.topcards
+        assert win.candidates_scroll.viewport().height() >= 195
+        assert win.topcards_scroll.verticalScrollBar().maximum() > 0
+        combo = win.interpreter_selector
+        combo.setFocus()
+        win.topcards_scroll.ensureWidgetVisible(combo)
+        qapp.processEvents()
+        point = combo.mapTo(win.topcards_scroll.viewport(), combo.rect().center())
+        assert win.topcards_scroll.viewport().rect().contains(point)
+    finally:
+        win.close()

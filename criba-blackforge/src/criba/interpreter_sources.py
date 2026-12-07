@@ -201,7 +201,8 @@ def discover_models(source: str) -> SourceCatalog:
     if source == "openrouter":
         return SourceCatalog(
             source, _openrouter_free_rows(payload),
-            "OpenRouter · catálogo público de variantes gratuitas; acceso y cuota no comprobados.",
+            "OpenRouter · catálogo público de variantes gratuitas; "
+            "acceso y cuota no comprobados.",
         )
     if source != "opencode" and not isinstance(payload, dict):
         raise ValueError("El catálogo local no es un objeto JSON.")
@@ -230,7 +231,10 @@ def discover_models(source: str) -> SourceCatalog:
         # Zero-price rows must not disappear behind the full-catalog cap.
         for model, rate in sorted(rates.items(), key=lambda item: not item[1]):
             add(model, zero_price=rate)
-        note = "Hermes proxy · catálogo observado; OAuth sigue en Hermes. Precio y acceso NO verificados."
+        note = (
+            "Hermes proxy · catálogo observado; OAuth sigue en Hermes. "
+            "Precio y acceso NO verificados."
+        )
     elif source == "ollama":
         entries = payload.get("models")
         if not isinstance(entries, list):

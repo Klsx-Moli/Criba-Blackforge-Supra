@@ -3,7 +3,6 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-
 from criba import interpreter_sources as sources
 from criba.opencode_catalog import parse_opencode_legacy, parse_opencode_v2
 
@@ -108,7 +107,8 @@ def test_openrouter_public_get_does_not_send_key_body_proxy_or_redirect(monkeypa
 
     def opener(proxy, redirects):
         assert proxy.proxies == {}
-        assert redirects.redirect_request(None, None, 307, "", {}, "https://example.invalid") is None
+        redirect = redirects.redirect_request(None, None, 307, "", {}, "https://example.invalid")
+        assert redirect is None
         return Fixture()
 
     monkeypatch.setattr(sources, "build_opener", opener)
