@@ -6,6 +6,7 @@ A catalog entry is NOT evidence of free pricing, active auth, or inference.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -22,6 +23,8 @@ _OPENCODE_V2 = {
     "opencode-v2-providers": "http://127.0.0.1:4096/api/provider",
     "opencode-v2-models": "http://127.0.0.1:4096/api/model",
 }
+_OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models"
+_OPENROUTER_ID = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free", re.ASCII)
 _LIMIT = 1024 * 1024
 _OPENCODE_LIMIT = 4 * _LIMIT
 _MAX_MODELS = 500
@@ -74,12 +77,18 @@ def _get_local_json(source: str) -> Any:
     """Only pinned loopback URLs; never honor HTTP proxies or redirects."""
     url = (_URLS | _OPENCODE_V2)[source]
     limit = _OPENCODE_LIMIT if source.startswith("opencode") else _LIMIT
+    return _read_catalog_json(url, limit, legacy_html=source == "opencode")
+
+
+def _read_catalog_json(url: str, limit: int, *, legacy_html: bool = False) -> Any:
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     with opener.open(Request(url, method="GET",
                              headers={"Accept": "application/json"}), timeout=3) as response:
         if response.status != 200:
             raise ValueError("local service returned a non-success status")
-        if source == "opencode" and getattr(response, "headers", {}).get("Content-Type", "").lower().startswith("text/html"):
+        if legacy_html and getattr(response, "headers", {}).get(
+            "Content-Type", ""
+        ).lower().startswith("text/html"):
             raise _LegacyRouteMissing()
         body = response.read(limit + 1)
     if len(body) > limit:
@@ -144,21 +153,56 @@ def _read_opencode() -> tuple:
     return parse_opencode_v2(providers, models)
 
 
+def _openrouter_free_rows(payload: Any) -> tuple[ModelChoice, ...]:
+    records = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(records, list) or len(records) > 5000:
+        raise ValueError("OpenRouter: catálogo de modelos inválido.")
+    pricing: dict[str, bool] = {}
+    for entry in records:
+        if not isinstance(entry, dict):
+            continue
+        model = _name(entry.get("id"))
+        if model != "openrouter/free" and _OPENROUTER_ID.fullmatch(model) is None:
+            continue
+        architecture = entry.get("architecture")
+        outputs = architecture.get("output_modalities") if isinstance(architecture, dict) else None
+        text = isinstance(outputs, list) and "text" in outputs
+        pricing[model] = pricing.get(model, True) and text and _zero_price_reported(entry)
+    return tuple(
+        ModelChoice("openrouter", model, zero_price_reported=True)
+        for model, verified in pricing.items() if verified
+    )[:_MAX_MODELS]
+
+
 def discover_models(source: str) -> SourceCatalog:
     """Explicit GET-only refresh; never verify subscription or authenticate accounts."""
-    if not isinstance(source, str) or source not in _URLS:
+    if not isinstance(source, str) or source not in {*_URLS, "openrouter"}:
         raise ValueError("unsupported interpreter source")
+    if source == "openrouter" and os.environ.get(
+        "CRIBA_CATALOG_OFFLINE", ""
+    ).lower() in {"1", "true", "yes", "on"}:
+        raise ValueError("CATALOG_OFFLINE: el catálogo web está desactivado.")
     try:
-        payload = _read_opencode() if source == "opencode" else _get_local_json(source)
+        if source == "openrouter":
+            payload = _read_catalog_json(_OPENROUTER_CATALOG_URL, 4 * _LIMIT)
+        else:
+            payload = _read_opencode() if source == "opencode" else _get_local_json(source)
     except HTTPError as exc:
         # Emit a status code only; upstream errors and URLs may contain secrets.
         raise ValueError(f"CATALOG_HTTP_{exc.code}: el servicio local rechazó el catálogo.") from None
     except (OSError, URLError, ValueError, UnicodeError):
+        if source == "openrouter":
+            raise ValueError("OpenRouter: no se pudo leer el catálogo público.") from None
         raise ValueError(
             "Servicio local no disponible o catálogo inválido. "
             "Hermes: hermes proxy start; OpenCode: opencode serve; "
             "Ollama: inicia Ollama. No se han leído credenciales."
         ) from None
+    if source == "openrouter":
+        return SourceCatalog(
+            source, _openrouter_free_rows(payload),
+            "OpenRouter · catálogo público de variantes gratuitas; acceso y cuota no comprobados.",
+        )
     if source != "opencode" and not isinstance(payload, dict):
         raise ValueError("El catálogo local no es un objeto JSON.")
     models: list[ModelChoice] = []
@@ -198,7 +242,7 @@ def discover_models(source: str) -> SourceCatalog:
     else:
         for entry in payload:
             if _name(entry.provider):
-                add(entry.model, entry.provider, entry.connected is True)
+                add(entry.model, entry.provider, entry.connected is True, entry.zero_price_reported)
         note = (
             "OpenCode · catálogo y conexión reportada solamente. "
             "CRIBA aún no tiene adaptador seguro para ejecutar sesiones OpenCode."

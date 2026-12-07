@@ -67,7 +67,7 @@ def test_default_never_chooses_stale_cloud_model(win):
     assert selector.currentData() is None
     assert selector.currentText() == "Cargar modelo"
     assert "Cargar modelo" in win.header.model_btn.text()
-    assert selector.count() == 6
+    assert selector.count() == 8
 
 
 def test_hermes_catalog_requires_user_selection_and_no_free_claim(win, app):
@@ -1274,3 +1274,44 @@ def test_header_cargar_modelo_opens_file_picker_and_cancel_leaves_models_unchang
     assert seen[0][0] is win and "*.gguf" in seen[0][1]
     assert not config.exists()
     assert win.interpreter_selector.currentData() is None
+
+
+def test_opencode_free_and_openrouter_are_separate_and_read_only(win, monkeypatch):
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _, worker: workers.append(worker))
+    selector = win.interpreter_selector
+    selector.setCurrentIndex(selector.findData("source:opencode-free"))
+    workers[-1].signals.done.emit(SourceCatalog("opencode", (
+        ModelChoice("opencode", "fixture-free", "opencode", zero_price_reported=True),
+        ModelChoice("opencode", "paid", "opencode"),
+    ), "fixture"))
+    observed = [selector.itemData(i) for i in range(selector.count())]
+    assert ("opencode_catalog", "opencode/fixture-free") in observed
+    assert ("opencode_catalog", "opencode/paid") not in observed
+    selector.setCurrentIndex(selector.findData("source:openrouter"))
+    workers[-1].signals.done.emit(SourceCatalog("openrouter", (
+        ModelChoice("openrouter", "provider/m:free", zero_price_reported=True),
+        ModelChoice("openrouter", "provider/unknown"),
+    ), "fixture"))
+    observed = [selector.itemData(i) for i in range(selector.count())]
+    assert ("openrouter_catalog", "provider/unknown") not in observed
+    index = observed.index(("openrouter_catalog", "provider/m:free"))
+    selector.setCurrentIndex(index)
+    assert "NO EJECUTABLE" in win.topcards.interpreter_status.text()
+    assert "Cargar modelo" in win.header.model_btn.text()
+    assert len(workers) == 2
+
+
+def test_empty_openrouter_never_shows_a_paid_catalog_button(win, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _, worker: workers.append(worker))
+    selector = win.interpreter_selector
+    selector.setCurrentIndex(selector.findData("source:openrouter"))
+    workers[-1].signals.done.emit(SourceCatalog("openrouter", (), "fixture"))
+    dialog = win._source_help_dialog
+    assert dialog is not None
+    assert dialog.findChild(QPushButton, "sourceHelpFull") is None
+    dialog.findChild(QPushButton, "sourceHelpRetry").click()
+    assert len(workers) == 2 and selector.currentData() == "source:openrouter"

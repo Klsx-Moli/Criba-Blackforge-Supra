@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer
+from PySide6.QtCore import QStandardPaths, Qt, QThreadPool, QTimer
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -161,10 +161,17 @@ def open_gguf_loader(parent: QWidget) -> bool:
         )
         return False
 
+    places = QStandardPaths.StandardLocation
+    start = ""
+    for location in (places.DownloadLocation, places.DocumentsLocation, places.HomeLocation):
+        path = QStandardPaths.writableLocation(location)
+        if path and Path(path).is_dir():
+            start = path
+            break
     chosen, _ = QFileDialog.getOpenFileName(
         parent,
         t("model.gguf.title"),
-        "",
+        start,
         "Modelos GGUF (*.gguf *.GGUF)",
     )
     if not chosen:

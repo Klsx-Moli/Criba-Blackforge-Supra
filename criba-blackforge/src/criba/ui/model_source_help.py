@@ -20,7 +20,9 @@ _COMMAND = {
     "hermes": "hermes proxy start",
     "opencode": "opencode serve --hostname 127.0.0.1 --port 4096",
 }
-_NAME = {"hermes": "Hermes", "opencode": "OpenCode", "ollama": "Ollama"}
+_NAME = {
+    "hermes": "Hermes", "opencode": "OpenCode", "openrouter": "OpenRouter", "ollama": "Ollama",
+}
 
 
 def close_source_help(parent: QWidget) -> None:
@@ -49,6 +51,8 @@ def open_source_help(
     message = t(f"model.help.{reason}")
     if reason == "unavailable":
         message = t(f"model.help.start.{source}")
+    elif reason == "free" and source != "hermes":
+        message = t(f"model.help.free.{source}")
     note = t(f"model.help.note.{source}")
     label.setText(f"{message}\n\n{note}")
     layout.addWidget(label)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 _MAX_PROVIDERS = 512
 _MAX_ROWS_EXAMINED = 12000
@@ -25,6 +26,7 @@ class OpenCodeModel:
     model: str
     name: str
     connected: bool
+    zero_price_reported: bool = False
 
     @property
     def reference(self) -> str:
@@ -52,6 +54,42 @@ def _display_name(value: object, model: str) -> str:
     ):
         return value
     return model
+
+
+def _free_catalog_price(provider: str, model: str, raw: object, *, v2: bool) -> bool:
+    # V1 can synthesize zeros when the upstream source omits the price.
+    # Require an advertised Console free identity as well as a zero cost record.
+    if provider != "opencode" or not (model.endswith("-free") or model == "big-pickle"):
+        return False
+
+    def zero(value: object) -> bool:
+        return (type(value) in {int, float} or isinstance(value, Decimal)) and value == 0
+
+    def rate(tier: object) -> bool:
+        if not isinstance(tier, dict) or not {"input", "output"} <= tier.keys():
+            return False
+        for key, value in tier.items():
+            if key == "tier" and v2:
+                if (not isinstance(value, dict) or value.get("type") != "context"
+                        or type(value.get("size")) is not int or value["size"] < 1):
+                    return False
+            elif key == "cache":
+                if not isinstance(value, dict) or not value or not all(
+                    k in {"read", "write"} and zero(v) for k, v in value.items()
+                ):
+                    return False
+            elif not zero(value):
+                return False
+        return True
+
+    if v2:
+        return (isinstance(raw, list) and 0 < len(raw) <= 64
+                and all(rate(tier) for tier in raw))
+    return rate(raw)
+
+
+def _prioritize_free(rows: list[OpenCodeModel]) -> tuple[OpenCodeModel, ...]:
+    return tuple(sorted(rows, key=lambda row: not row.zero_price_reported)[:_MAX_MODELS_RETURNED])
 
 
 def parse_opencode_legacy(payload: object) -> tuple[OpenCodeModel, ...]:
@@ -87,9 +125,12 @@ def parse_opencode_legacy(payload: object) -> tuple[OpenCodeModel, ...]:
             if not isinstance(record, dict):
                 raise ValueError("OpenCode v1: registro de modelo inválido.")
             rows.append(
-                OpenCodeModel(pid, mid, _display_name(record.get("name"), mid), pid in connected)
+                OpenCodeModel(
+                    pid, mid, _display_name(record.get("name"), mid), pid in connected,
+                    _free_catalog_price(pid, mid, record.get("cost"), v2=False),
+                )
             )
-    return tuple(rows[:_MAX_MODELS_RETURNED])
+    return _prioritize_free(rows)
 
 
 def _located_list(payload: object, maximum: int) -> tuple[str, list[object]]:
@@ -154,6 +195,8 @@ def parse_opencode_v2(
             raise ValueError("OpenCode v2: tipo de modelo inválido.")
         if not enabled or kind != "chat" or activation_by_id.get(pid) in {None, "disabled"}:
             continue
-        if len(rows) < _MAX_MODELS_RETURNED:
-            rows.append(OpenCodeModel(pid, mid, _display_name(model.get("name"), mid), False))
-    return tuple(rows)
+        rows.append(OpenCodeModel(
+            pid, mid, _display_name(model.get("name"), mid), False,
+            _free_catalog_price(pid, mid, model.get("cost"), v2=True),
+        ))
+    return _prioritize_free(rows)

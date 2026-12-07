@@ -664,11 +664,11 @@ def on_inventar(win: Any) -> None:
             isinstance(chosen, str) and
             (chosen.startswith("source:") or chosen.startswith("catalog:"))
         ) or (isinstance(chosen, (tuple, list)) and chosen and
-               chosen[0] in {"opencode_catalog", "ollama_catalog"})
+               chosen[0] in {"opencode_catalog", "openrouter_catalog", "ollama_catalog"})
     ):
         show_error(win, "Cargar modelo",
                    "Selecciona y activa primero un modelo desde Hermes, Ollama o GGUF. "
-                   "OpenCode está disponible solo para explorar el catálogo.")
+                   "OpenCode y OpenRouter están disponibles solo para explorar sus catálogos.")
         return
     local_state_at_queue = None
     if selected is not None and chosen == "local_llama":
@@ -1977,7 +1977,7 @@ def _interpreter_catalog_rows(win: Any) -> list[tuple[int, str, str]]:
     return [
         (i, selector.itemText(i), str(selector.itemData(i, Qt.ItemDataRole.ToolTipRole) or ""))
         for i in range(selector.count())
-        if selector.itemData(i, provenance) in {"hermes", "opencode", "ollama"}
+        if selector.itemData(i, provenance) in {"hermes", "opencode", "openrouter", "ollama"}
     ]
 
 
@@ -2010,6 +2010,10 @@ def on_search_interpreter_catalog(win: Any) -> None:
         return
 
 
+def _catalog_source_key(source: str, zero_only: bool) -> str:
+    return f"source:{source}{'-free' if zero_only and source != 'openrouter' else ''}"
+
+
 def _show_source_help(win: Any, source: str, reason: str, zero_only: bool) -> None:
     from .model_source_help import open_source_help
 
@@ -2025,15 +2029,18 @@ def _show_source_help(win: Any, source: str, reason: str, zero_only: bool) -> No
         if index >= 0:
             selector.setCurrentIndex(index)
 
-    key = "source:hermes-free" if zero_only else f"source:{source}"
+    key = _catalog_source_key(source, zero_only)
 
     def retry() -> None:
         choose(key)
 
     def full() -> None:
-        choose("source:hermes")
+        choose(f"source:{source}")
 
-    open_source_help(win, source, reason, retry, full if reason == "free" else None)
+    open_source_help(
+        win, source, reason, retry,
+        full if reason == "free" and source in {"hermes", "opencode"} else None,
+    )
 
 
 def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool = False) -> None:
@@ -2042,7 +2049,7 @@ def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool =
     if selector is None:
         return
     try:
-        key = "source:hermes-free" if zero_only else f"source:{source}"
+        key = _catalog_source_key(source, zero_only)
         if selector.currentData() != key:
             return  # stale worker result for a different user selection
     except RuntimeError:
@@ -2064,10 +2071,17 @@ def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool =
             elif source == "ollama":
                 label = f"Ollama · {entry.model_id}"
                 data = ("ollama_catalog", entry.model_id)
+            elif source == "openrouter":
+                label = f"OpenRouter · {entry.model_id} · 0/0"
+                data = ("openrouter_catalog", entry.model_id)
+                tooltip = f"{entry.model_id}\n{_t('model.help.note.openrouter')}"
             else:
                 status = "conectado según catálogo" if entry.connected_reported else "sin conexión indicada"
-                label = f"OpenCode · {entry.provider}/{entry.model_id} · {status}"
-                data = ("opencode_catalog", f"{entry.provider}/{entry.model_id}")
+                exact = f"{entry.provider}/{entry.model_id}"
+                mark = " · 0/0" if entry.zero_price_reported else ""
+                label = f"OpenCode · {exact}{mark} · {status}"
+                data = ("opencode_catalog", exact)
+                tooltip = f"{exact}\n{_t('model.help.note.opencode')}"
             selector.addItem(label, data)
             pos = selector.count() - 1
             selector.setItemData(pos, source, provenance_role)
@@ -2079,7 +2093,7 @@ def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool =
         selector.blockSignals(previous_blocked)
     cards = getattr(win, "topcards", None)
     if cards is not None:
-        if zero_only:
+        if zero_only and source == "hermes":
             message = (
                 f"Hermes: {len(entries)} con tarifa 0/0 publicada. Abre el selector y elige uno. "
                 "Tu plan y cuota no se han comprobado."
@@ -2087,6 +2101,9 @@ def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool =
                 "Hermes no anuncia modelos en el filtro 0/0. No se muestran alternativas "
                 "automáticamente; puedes consultar el catálogo completo aparte."
             )
+        elif zero_only:
+            provider = "OpenCode" if source == "opencode" else "OpenRouter"
+            message = _t("model.free.result").format(provider=provider, count=len(entries))
         else:
             message = (
                 f"{source}: {len(entries)} modelos del catálogo · "
@@ -2105,7 +2122,7 @@ def _on_source_catalog_error(win: Any, source: str, error: str, *, zero_only: bo
     if selector is None:
         return
     try:
-        key = "source:hermes-free" if zero_only else f"source:{source}"
+        key = _catalog_source_key(source, zero_only)
         if selector.currentData() != key:
             return
         discarded = [(i, selector.itemData(i, Qt.ItemDataRole.UserRole + 1))
@@ -2126,6 +2143,7 @@ def _on_source_catalog_error(win: Any, source: str, error: str, *, zero_only: bo
         "CATALOG_HTTP_401": ("auth", "El catálogo pidió autenticación."),
         "CATALOG_HTTP_403": ("auth", "El catálogo pidió autorización."),
         "CATALOG_HTTP_429": ("rate", "El proveedor limitó la consulta."),
+        "CATALOG_OFFLINE": ("offline", "La consulta web está desactivada."),
     }.get(status, ("unavailable", "No se pudo consultar el catálogo local."))
     if status in {"CATALOG_HTTP_404", "CATALOG_HTTP_405", "CATALOG_HTTP_410"}:
         reason, message = "route", "No se encontró la ruta de catálogo."
@@ -2366,9 +2384,8 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
     win._model_source_generation = generation
     if isinstance(data, str) and data.startswith("source:"):
         source = data.split(":", 1)[1]
-        zero_only = source == "hermes-free"
-        if zero_only:
-            source = "hermes"
+        zero_only = source in {"hermes-free", "opencode-free", "openrouter"}
+        source = source.removesuffix("-free")
         # Hide older entries immediately, including while a new GET is pending.
         blocked = selector.blockSignals(True)
         try:
@@ -2379,18 +2396,19 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
             selector.blockSignals(blocked)
         if cards is not None:
             cards.interpreter_status.setText(
-                f"{source} · consultando catálogo local (solo GET, sin inferencia)…"
+                (_t("model.openrouter.loading") if source == "openrouter"
+                 else f"{source} · consultando catálogo local (solo GET, sin inferencia)…")
             )
         _queue_source_catalog(win, source, generation, zero_only)
         refresh_labels()
         return
     if isinstance(data, (tuple, list)) and len(data) == 2:
         backend, model = data
-        if backend == "opencode_catalog":
+        if backend in {"opencode_catalog", "openrouter_catalog"}:
             if cards is not None:
+                provider = "OpenCode" if backend == "opencode_catalog" else "OpenRouter"
                 cards.interpreter_status.setText(
-                    f"OpenCode · {model}: catálogo disponible, "
-                    "sin adaptador de interpretación seguro. NO EJECUTABLE."
+                    _t("model.catalog.not_executable").format(provider=provider, model=model)
                 )
             refresh_labels()
             return

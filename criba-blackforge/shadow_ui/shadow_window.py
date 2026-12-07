@@ -896,6 +896,8 @@ class TopCardsWidget(QWidget):
             "source:hermes-free": "model.hermes.free",
             "source:hermes": "model.hermes.all",
             "source:opencode": "model.opencatalog",
+            "source:opencode-free": "model.opencode.free",
+            "source:openrouter": "model.openrouter.free",
             "source:ollama": "model.ollamacatalog",
         }
         for source, key in source_labels.items():
@@ -920,10 +922,15 @@ class TopCardsWidget(QWidget):
                 index = self.interpreter_selector.findData(source)
                 if index >= 0:
                     self.interpreter_selector.setItemText(index, _t(key))
-            self.interpreter_selector.setItemData(
-                self.interpreter_selector.findData("source:hermes-free"),
-                _t("model.free.help"), Qt.ItemDataRole.ToolTipRole,
-            )
+            for origin, hint in (
+                ("hermes-free", "model.free.help"),
+                ("opencode-free", "model.opencode.hint"),
+                ("openrouter", "model.openrouter.hint"),
+            ):
+                self.interpreter_selector.setItemData(
+                    self.interpreter_selector.findData(f"source:{origin}"),
+                    _t(hint), Qt.ItemDataRole.ToolTipRole,
+                )
 
         bind_callback(refresh_source_strings)
         refresh_source_strings()
