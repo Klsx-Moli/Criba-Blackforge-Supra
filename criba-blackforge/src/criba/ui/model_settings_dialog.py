@@ -464,6 +464,25 @@ class ModelSettingsDialog(QDialog):
         if item is None:
             return
         profile_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        profile = self._profile_by_id(profile_id)
+        if profile is None:
+            return
+        name = self.name_edit.text().strip() or profile.name
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("Eliminar perfil de modelo")
+        confirm.setIcon(QMessageBox.Icon.Question)
+        confirm.setTextFormat(Qt.TextFormat.PlainText)
+        confirm.setText(
+            f"¿Quitar «{name}» de la configuración?\n\n"
+            "El cambio se aplica solo al guardar. No se borrarán los archivos del modelo."
+        )
+        confirm.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        confirm.button(QMessageBox.StandardButton.Yes).setText("Quitar perfil")
+        confirm.button(QMessageBox.StandardButton.No).setText("Cancelar")
+        confirm.setDefaultButton(QMessageBox.StandardButton.No)
+        confirm.setEscapeButton(QMessageBox.StandardButton.No)
+        if confirm.exec() != QMessageBox.StandardButton.Yes:
+            return
         self.settings.profiles = [
             p for p in self.settings.profiles if p.id != profile_id
         ]
