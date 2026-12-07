@@ -67,7 +67,7 @@ def test_default_never_chooses_stale_cloud_model(win):
     assert selector.currentData() is None
     assert selector.currentText() == "Cargar modelo"
     assert "Cargar modelo" in win.header.model_btn.text()
-    assert selector.count() == 5
+    assert selector.count() == 6
 
 
 def test_hermes_catalog_requires_user_selection_and_no_free_claim(win, app):
@@ -87,7 +87,8 @@ def test_hermes_catalog_requires_user_selection_and_no_free_claim(win, app):
     ]
     assert len(choices) == 1
     index, label = choices[0]
-    assert "precio no verificado" in label
+    assert label == "provider/actual-model"
+    assert "precio no verificado" in selector.itemData(index, Qt.ItemDataRole.ToolTipRole)
     assert "· free" not in label
     selector.setCurrentIndex(index)
     assert "provider/actual-model" in win.header.model_btn.text()
@@ -1008,3 +1009,176 @@ def test_f36_ollama_reads_exact_snapshotted_config_path(
     assert seen_snapshots == [expected_bytes]
     stored = real_decoder(config_path.read_bytes())
     assert stored.active_profile().model == "f36:identity"
+
+
+def test_free_view_loads_only_explicit_zero_and_keeps_full_id(win, app, monkeypatch):
+    long_id = "provider/" + "full-length-model-identifier-" * 4
+    catalog = SourceCatalog("hermes", (
+        ModelChoice("hermes", "provider/unknown"),
+        ModelChoice("hermes", long_id, zero_price_reported=True),
+    ), "fixture")
+    callbacks = []
+
+    def queue(_win, worker):
+        callbacks.append(worker)
+
+    monkeypatch.setattr(actions, "_start_worker", queue)
+    selector = win.interpreter_selector
+
+    def item_index(data):
+        return next((i for i in range(selector.count()) if selector.itemData(i) == data), -1)
+    selector.setCurrentIndex(selector.findData("source:hermes-free"))
+    callbacks[-1].signals.done.emit(catalog)
+    assert selector.currentData() is None
+    index = item_index(("openai_compatible", long_id))
+    assert index > 0
+    assert selector.itemText(index) == f"{long_id} · 0/0"
+    assert long_id in selector.itemData(index, Qt.ItemDataRole.ToolTipRole)
+    assert item_index(("openai_compatible", "provider/unknown")) == -1
+    assert "1 con tarifa 0/0" in win.topcards.interpreter_status.text()
+    selector.showPopup()
+    app.processEvents()
+    assert selector.view().minimumWidth() > selector.width()
+    assert selector.view().textElideMode() == Qt.TextElideMode.ElideNone
+    selector.hidePopup()
+    selector.setCurrentIndex(selector.findData("source:hermes"))
+    # Old results disappear before the next request finishes.
+    assert item_index(("openai_compatible", long_id)) == -1
+    callbacks[-1].signals.done.emit(catalog)
+    assert item_index(("openai_compatible", "provider/unknown")) > 0
+    selector.setCurrentIndex(selector.findData("source:hermes-free"))
+    callbacks[-1].signals.done.emit(SourceCatalog("hermes", (
+        ModelChoice("hermes", "provider/unknown"),
+    ), "fixture"))
+    assert selector.currentData() is None
+    assert item_index(("openai_compatible", "provider/unknown")) == -1
+    assert "no anuncia modelos" in win.topcards.interpreter_status.text()
+
+
+def _fixture_hermes_rows(win, zero_only):
+    selector = win.interpreter_selector
+    previous = selector.blockSignals(True)
+    selector.setCurrentIndex(selector.findData("source:hermes-free" if zero_only else "source:hermes"))
+    selector.blockSignals(previous)
+    actions._on_source_catalog(win, "hermes", SourceCatalog(
+        "hermes", (ModelChoice("hermes", "fixture/full-hermes-id", zero_price_reported=True),),
+        "fixture",
+    ), zero_only=zero_only)
+    return selector
+
+
+def test_catalog_search_applies_only_the_explicit_current_choice(win, monkeypatch):
+    from criba.ui import catalog_picker
+    selector = _fixture_hermes_rows(win, False)
+    assert win.topcards.catalog_search.isEnabled()
+    seen = []
+
+    def picker(_parent, rows):
+        seen.extend(rows)
+        return rows[0][0]
+
+    monkeypatch.setattr(catalog_picker, "pick_catalog_row", picker)
+    win.topcards.catalog_search.click()
+    assert "fixture/full-hermes-id" in seen[0][1]
+    assert selector.currentData() == ("openai_compatible", "fixture/full-hermes-id")
+
+
+def test_catalog_search_drops_stale_index(win, monkeypatch):
+    from criba.ui import catalog_picker
+    selector = _fixture_hermes_rows(win, False)
+
+    def picker(_parent, rows):
+        pos = rows[0][0]
+        selector.setItemData(pos, ("openai_compatible", "changed"))
+        return pos
+
+    monkeypatch.setattr(catalog_picker, "pick_catalog_row", picker)
+    win.topcards.catalog_search.click()
+    assert selector.currentData() is None
+
+
+@pytest.mark.parametrize("reply_kind", ["paid", "missing", "error", "zero"])
+def test_free_view_revalidates_current_price_before_inference(win, monkeypatch, reply_kind):
+    from criba import interpreter_sources as sources
+    selector = _fixture_hermes_rows(win, True)
+    selector.setCurrentIndex(actions._interpreter_catalog_rows(win)[0][0])
+    win.problem = "Una pregunta sintética"
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+
+    def refresh(source):
+        assert source == "hermes"
+        if reply_kind == "error":
+            raise ValueError("fixture")
+        entries = () if reply_kind == "missing" else (
+            ModelChoice("hermes", "fixture/full-hermes-id", zero_price_reported=reply_kind == "zero"),
+        )
+        return SourceCatalog(source, entries, "fixture")
+
+    monkeypatch.setattr(sources, "discover_models", refresh)
+
+    def run(*_args, **_kwargs):
+        assert reply_kind == "zero", "unexpected expensive call"
+        raise LookupError("inference boundary reached; this fixture sent no prompt")
+
+    monkeypatch.setattr(actions, "_run_inventar", run)
+    workers = []
+    monkeypatch.setattr(actions, "_launch_criba_view_work", lambda _w, _t, worker, *_c: workers.append(worker))
+    actions.on_inventar(win)
+    assert len(workers) == 1
+    if reply_kind == "zero":
+        with pytest.raises(LookupError, match="sent no prompt"):
+            workers[0].fn()
+    else:
+        with pytest.raises(RuntimeError, match="No se envió ningún prompt"):
+            workers[0].fn()
+
+
+def test_language_switch_preserves_loaded_catalog_and_selection(win):
+    from criba.ui import i18n
+
+    selector = _fixture_hermes_rows(win, True)
+    row = actions._interpreter_catalog_rows(win)[0][0]
+    selector.setCurrentIndex(row)
+    data = selector.currentData()
+    original_lang = i18n.lang()
+    try:
+        i18n.set_lang("en")
+        assert "Free only" in selector.itemText(selector.findData("source:hermes-free"))
+        assert win.topcards.catalog_search.accessibleName() == "Search model catalog"
+        i18n.set_lang("es")
+        assert "Solo gratis" in selector.itemText(selector.findData("source:hermes-free"))
+        assert selector.currentData() == data
+    finally:
+        i18n.set_lang(original_lang)
+
+
+def test_catalog_coalesces_same_source_and_ignores_outdated_reply(win, monkeypatch):
+    selector = win.interpreter_selector
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _win, worker: workers.append(worker))
+    hermes_all = selector.findData("source:hermes")
+    hermes_free = selector.findData("source:hermes-free")
+    opencode = selector.findData("source:opencode")
+    stale = SourceCatalog("hermes", (ModelChoice("hermes", "fixture/stale"),), "fixture")
+    latest = SourceCatalog("hermes", (
+        ModelChoice("hermes", "fixture/latest", zero_price_reported=True),
+    ), "fixture")
+    selector.setCurrentIndex(hermes_all)
+    selector.setCurrentIndex(opencode)
+    selector.setCurrentIndex(hermes_free)
+    assert len(workers) == 2  # one Hermes and one OpenCode even after reselecting
+    workers[0].signals.done.emit(stale)
+    assert len(workers) == 3  # most recent Hermes intent replayed, not the old result
+    assert selector.currentData() == "source:hermes-free"
+    assert not actions._interpreter_catalog_rows(win)
+    workers[2].signals.done.emit(latest)
+    assert selector.currentData() is None
+    assert [str(text) for _, text, _ in actions._interpreter_catalog_rows(win)] == [
+        "fixture/latest · 0/0"
+    ]
+    actions.invalidate_model_catalog(win)
+    workers[1].signals.done.emit(SourceCatalog("opencode", (
+        ModelChoice("opencode", "late", "provider"),), "fixture"))
+    assert [str(text) for _, text, _ in actions._interpreter_catalog_rows(win)] == [
+        "fixture/latest · 0/0"
+    ]

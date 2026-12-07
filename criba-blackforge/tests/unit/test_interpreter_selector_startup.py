@@ -30,8 +30,8 @@ def test_interpreter_selector_shows_cargar_modelo_on_startup(qapp) -> None:
     assert selector.currentIndex() == 0
     assert selector.currentData() is None
     assert selector.itemText(0) == "Cargar modelo"
-    assert [selector.itemData(i) for i in range(1, 4)] == [
-        "source:hermes", "source:opencode", "source:ollama"
+    assert [selector.itemData(i) for i in range(1, 5)] == [
+        "source:hermes-free", "source:hermes", "source:opencode", "source:ollama"
     ]
     local_index = next(
         i for i in range(selector.count()) if selector.itemData(i) == BACKEND_LOCAL

@@ -221,11 +221,11 @@ def test_shadow_expone_selector_real_y_salidas_copiables(qapp, tmp_path, monkeyp
         from criba.interprete.seleccion import BACKEND_LOCAL
 
         # No se anuncian modelos libres obsoletos ni se inicia un intérprete.
-        assert selector.count() == 5
+        assert selector.count() == 6
         assert selector.currentData() is None
         assert selector.itemText(0) == "Cargar modelo"
-        assert [selector.itemData(i) for i in (1, 2, 3)] == [
-            "source:hermes", "source:opencode", "source:ollama"
+        assert [selector.itemData(i) for i in (1, 2, 3, 4)] == [
+            "source:hermes-free", "source:hermes", "source:opencode", "source:ollama"
         ]
         local_index = selector.count() - 1
         assert selector.itemData(local_index) == BACKEND_LOCAL

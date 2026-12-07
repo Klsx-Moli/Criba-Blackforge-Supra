@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
+from time import monotonic
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +39,7 @@ from ..model_config import (
     save_model_settings,
 )
 from ..model_runtime import test_model_profile
-from .actions import Worker, _editable_model_settings_bytes, _start_worker
+from .actions import Worker, _connect_view_result, _editable_model_settings_bytes, _start_worker
 
 
 def _read_shared_settings_snapshot() -> tuple[Path, bytes | None, bool]:
@@ -81,6 +83,7 @@ class ModelSettingsDialog(QDialog):
         self._current_profile_id = ""
         self._breath_timer: QTimer | None = None
         self._breath_phase = 0
+        self._active_probe: object | None = None
         self.setWindowTitle("CRIBA · Modelos IA")
         self.setMinimumSize(640, 360)
         self.resize(980, 690)
@@ -313,6 +316,24 @@ class ModelSettingsDialog(QDialog):
         self._loading = False
         self.profile_list.setCurrentRow(active_row)
 
+    def seed_local_draft(self, profile: ModelProfile) -> None:
+        """Prefill a new draft without replacing a profile or writing to disk."""
+        self._draft_previous_active = (self.settings.enabled, self.settings.active_profile_id)
+        self.settings.profiles.append(profile)
+        self.settings.active_profile_id = profile.id
+        self._populate_profiles()
+        # The new active slot is selected in memory only. Saving the checkbox
+        # explicitly controls runtime activation; a cancelled draft stays absent.
+        self.use_model.setChecked(False)
+        self.status_label.setText(
+            "Perfil nuevo sin activar. Marca «Usar el perfil activo» para activarlo al guardar. "
+            + ("llama.cpp usa el archivo en su sitio. Si está en USB, déjalo conectado. "
+               "Indica tu llama-server y permite su arranque si lo quieres. "
+               "Si usas uno que ya está abierto, pon el alias exacto que anuncia."
+               if profile.backend == "llama_cpp" else
+               "Ollama ya registró la copia. Esta ventana no ha probado el modelo.")
+        )
+
     def _profile_by_id(self, profile_id: str) -> ModelProfile | None:
         return next(
             (profile for profile in self.settings.profiles if profile.id == profile_id),
@@ -375,9 +396,11 @@ class ModelSettingsDialog(QDialog):
         profile.max_output_tokens = self.output_spin.value()
         profile.timeout = self.timeout_spin.value()
         profile.parallel_slots = self.parallel_spin.value()
-        item = self.profile_list.currentItem()
-        if item is not None:
-            item.setText(profile.name)
+        for row in range(self.profile_list.count()):
+            item = self.profile_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == profile.id:
+                item.setText(profile.name)
+                break
 
     def _update_backend_fields(self) -> None:
         if not hasattr(self, "gguf_row"):
@@ -463,68 +486,53 @@ class ModelSettingsDialog(QDialog):
         )
 
     def _test_profile(self) -> None:
+        if self._active_probe is not None:
+            return
         profile = self._profile_by_id(self._current_profile_id)
         self._store_form(profile)
         if profile is None:
             return
+        snapshot = replace(profile)
+        token = object()
+        self._active_probe = token
         self.test_button.setEnabled(False)
-        self.status_label.setText(
-            "Comprobando el runtime y cargando el GGUF si es necesario…"
-        )
+        self.status_label.setText("Comprobando el runtime elegido…")
         self._start_breathing()
-        worker = Worker(lambda: test_model_profile(profile, start=True))
-        worker.signals.done.connect(self._on_test_ok)
-        worker.signals.fail.connect(self._on_test_error)
-        _start_worker(self, worker)
-        # Safety net: always restore the button even if the worker crashes
-        worker.signals.finished.connect(lambda: self._stop_breathing())
-        # Progress updates: show what is actually happening
-        self._progress_timer = QTimer(self)
-        self._progress_timer.setInterval(2000)
-        self._progress_timer.timeout.connect(self._update_progress)
-        self._progress_timer.start()
-        worker.signals.finished.connect(lambda: self._progress_timer.stop())
+        began = monotonic()
+        timer = QTimer(self)
+        timer.setInterval(1000)
+        timer.timeout.connect(lambda: self.status_label.setText(
+            f"Comprobando el runtime elegido… {int(monotonic() - began)} s"
+        ))
 
-    def _update_progress(self) -> None:
-        """Show real progress instead of a static 'Cargando…'."""
-        profile = self._profile_by_id(self._current_profile_id)
-        if profile is None:
-            return
-        try:
-            from ..model_runtime import _runtime_status
-
-            try:
-                status = _runtime_status(profile, timeout=2.0)
-                if status:
-                    self.status_label.setText(
-                        f"Runtime respondiendo · cargando {profile.model}…"
-                    )
-                    return
-            except Exception:
-                pass
-            if profile.backend == "llama_cpp" and profile.auto_start:
+        def complete(ok: bool, result: Any) -> None:
+            self._active_probe = None
+            timer.stop()
+            timer.deleteLater()
+            self._stop_breathing()
+            self.test_button.setEnabled(True)
+            current = self._profile_by_id(self._current_profile_id)
+            self._store_form(current)
+            if current != snapshot:
                 self.status_label.setText(
-                    f"Arrancando llama-server · cargando {profile.model}…"
+                    "El perfil cambió durante la prueba. Vuelve a probar el perfil actual."
                 )
+            elif ok:
+                self.status_label.setText(f"✓ {result}")
             else:
-                self.status_label.setText("Conectando con el runtime…")
-        except Exception:
-            self.status_label.setText("Comprobando el runtime…")
+                detail = str(result).splitlines()
+                self.status_label.setText(f"✕ {detail[0] if detail else 'Sin respuesta'}")
 
-    def _on_test_ok(self, result: Any) -> None:
-        self._stop_breathing()
-        if hasattr(self, "_progress_timer"):
-            self._progress_timer.stop()
-        self.test_button.setEnabled(True)
-        self.status_label.setText(f"✓ {result}")
-
-    def _on_test_error(self, message: str) -> None:
-        self._stop_breathing()
-        if hasattr(self, "_progress_timer"):
-            self._progress_timer.stop()
-        self.test_button.setEnabled(True)
-        first_line = message.splitlines()[0]
-        self.status_label.setText(f"✕ {first_line}")
+        worker = Worker(lambda: test_model_profile(snapshot, start=True))
+        _connect_view_result(
+            self, worker, lambda: self._active_probe is token,
+            lambda value: complete(True, value), lambda text: complete(False, text),
+        )
+        timer.start()
+        try:
+            _start_worker(self, worker)
+        except RuntimeError:
+            complete(False, "No se pudo iniciar la comprobación.")
 
     def _save(self) -> None:
         profile = self._profile_by_id(self._current_profile_id)
@@ -532,6 +540,12 @@ class ModelSettingsDialog(QDialog):
         self.settings.enabled = self.use_model.isChecked()
         if profile is not None:
             self.settings.active_profile_id = profile.id
+        before_draft = getattr(self, "_draft_previous_active", None)
+        if before_draft is not None and not self.use_model.isChecked():
+            was_enabled, previous_id = before_draft
+            self.settings.enabled = bool(was_enabled and self._profile_by_id(previous_id))
+            if self._profile_by_id(previous_id):
+                self.settings.active_profile_id = previous_id
         # A modal editor must not turn unknown/future/corrupt disk content
         # into default model settings, or overwrite another process's edit.
         current_path, current_bytes, current_safe = _read_shared_settings_snapshot()
@@ -561,8 +575,15 @@ class ModelSettingsDialog(QDialog):
         self.accept()
 
 
-def open_model_settings(parent: QWidget | None = None) -> bool:
+def open_model_settings(
+    parent: QWidget | None = None, *, draft: ModelProfile | None = None,
+) -> bool:
     """Open the shared settings dialog and return whether it was saved."""
 
     dialog = ModelSettingsDialog(parent)
-    return dialog.exec() == QDialog.DialogCode.Accepted
+    try:
+        if draft is not None:
+            dialog.seed_local_draft(draft)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+    finally:
+        dialog.deleteLater()

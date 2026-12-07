@@ -725,13 +725,17 @@ def on_inventar(win: Any) -> None:
                 "elimínala antes de Inventar."
             )
             return
-    # Model catalogs do not attest free pricing or subscription quota.
+    zero_only = bool(
+        selected is not None and
+        selected.itemData(selected.currentIndex(), Qt.ItemDataRole.UserRole + 3)
+    )
+    # Catalog tariffs do not prove account pricing or subscription quota.
     # A Hermes catalog choice must be authorized per run before ANY mutator.
     if (selected is not None and isinstance(chosen, (tuple, list))
             and len(chosen) == 2 and chosen[0] == "openai_compatible"):
         consent_identity = (
             selected.currentIndex(), selected.currentData(), win.problem,
-            _hermes_run_env_snapshot(), mode, seed,
+            _hermes_run_env_snapshot(), mode, seed, zero_only,
         )
         from PySide6.QtWidgets import QMessageBox
 
@@ -751,6 +755,7 @@ def on_inventar(win: Any) -> None:
             current_identity = (
                 selected.currentIndex(), selected.currentData(), win.problem,
                 _hermes_run_env_snapshot(), *_invention_controls(win),
+                bool(selected.itemData(selected.currentIndex(), Qt.ItemDataRole.UserRole + 3)),
             )
             current_data = selected.currentData()
             still_hermes = (
@@ -814,6 +819,9 @@ def on_inventar(win: Any) -> None:
     win.evidence_mode = evidence_mode
     if topcards is not None:
         topcards.interpreter_selector.setEnabled(False)
+        search = getattr(topcards, "catalog_search", None)
+        if search is not None:
+            search.setEnabled(False)
         topcards.cancel_interpretation.setEnabled(True)
         topcards.cancel_interpretation.setText("Cancelar interpretación")
         topcards.cancel_interpretation.show()
@@ -837,6 +845,24 @@ def on_inventar(win: Any) -> None:
                 "REMOTE_CONFIG_CHANGED_BEFORE_DISPATCH: "
                 "la configuración de Hermes cambió antes de iniciar."
             )
+        if backend == "openai_compatible" and zero_only:
+            from ..interpreter_sources import discover_models
+            try:
+                advertised = discover_models("hermes")
+            except ValueError:
+                raise RuntimeError(
+                    "No se pudo reconfirmar la tarifa 0/0. No se envió ningún prompt."
+                ) from None
+            if not any(row.model_id == model and row.zero_price_reported
+                       for row in advertised.models):
+                raise RuntimeError(
+                    "Hermes ya no anuncia este modelo a tarifa 0/0. No se envió ningún prompt."
+                )
+            if (ticket.cancel.is_set() or _hermes_run_env_snapshot() != remote_env_at_queue
+                    or not _hermes_proxy_base_ok()):
+                raise RuntimeError(
+                    "La solicitud se canceló o la conexión cambió. No se envió ningún prompt."
+                )
         if local_state_at_queue is not None:
             try:
                 current_local_state = _local_run_state_snapshot()
@@ -875,6 +901,9 @@ def _finish_invent_controls(win: Any) -> None:
     if topcards is None:
         return
     topcards.interpreter_selector.setEnabled(True)
+    search = getattr(topcards, "catalog_search", None)
+    if search is not None:
+        search.setEnabled(bool(_interpreter_catalog_rows(win)))
     topcards.cancel_interpretation.hide()
 
 
@@ -1940,13 +1969,55 @@ def _refresh_interpreter_selector(win: Any) -> None:
         refresh()
 
 
-def _on_source_catalog(win: Any, source: str, catalog: Any) -> None:
+def _interpreter_catalog_rows(win: Any) -> list[tuple[int, str, str]]:
+    selector = getattr(win, "interpreter_selector", None)
+    if selector is None:
+        return []
+    provenance = Qt.ItemDataRole.UserRole + 1
+    return [
+        (i, selector.itemText(i), str(selector.itemData(i, Qt.ItemDataRole.ToolTipRole) or ""))
+        for i in range(selector.count())
+        if selector.itemData(i, provenance) in {"hermes", "opencode", "ollama"}
+    ]
+
+
+def on_search_interpreter_catalog(win: Any) -> None:
+    selector = getattr(win, "interpreter_selector", None)
+    if selector is None or not selector.isEnabled():
+        return
+    rows = _interpreter_catalog_rows(win)
+    if not rows:
+        return
+    from .catalog_picker import pick_catalog_row
+
+    generation = getattr(win, "_model_source_generation", 0)
+    identity = {i: (selector.itemData(i), text, tooltip) for i, text, tooltip in rows}
+    index = pick_catalog_row(win, rows)
+    # A provider reply or window change while the dialog is open cannot
+    # redirect a clicked name to a different model at the same row number.
+    try:
+        if index is None or index not in identity or not selector.isEnabled():
+            return
+        if generation != getattr(win, "_model_source_generation", 0):
+            return
+        if identity[index] != (
+            selector.itemData(index), selector.itemText(index),
+            str(selector.itemData(index, Qt.ItemDataRole.ToolTipRole) or ""),
+        ):
+            return
+        selector.setCurrentIndex(index)
+    except RuntimeError:
+        return
+
+
+def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool = False) -> None:
     """Install read-only catalog entries; selection still requires an explicit click."""
     selector = getattr(win, "interpreter_selector", None)
     if selector is None:
         return
     try:
-        if selector.currentData() != f"source:{source}":
+        key = "source:hermes-free" if zero_only else f"source:{source}"
+        if selector.currentData() != key:
             return  # stale worker result for a different user selection
     except RuntimeError:
         return  # Qt widget was destroyed while GET was running.
@@ -1956,9 +2027,13 @@ def _on_source_catalog(win: Any, source: str, catalog: Any) -> None:
         for i in range(selector.count() - 1, -1, -1):
             if selector.itemData(i, provenance_role) == source:
                 selector.removeItem(i)
-        for entry in catalog.models:
+        entries = [e for e in catalog.models if not zero_only or e.zero_price_reported]
+        for entry in entries:
+            tooltip = ""
             if source == "hermes":
-                label = f"Hermes · {entry.model_id} · precio no verificado"
+                label = f"{entry.model_id}{' · 0/0' if entry.zero_price_reported else ''}"
+                price = "0/0 según catálogo" if entry.zero_price_reported else "precio no verificado"
+                tooltip = f"{entry.model_id} · {price} · cuenta y cuota no verificadas"
                 data = ("openai_compatible", entry.model_id)
             elif source == "ollama":
                 label = f"Ollama · {entry.model_id}"
@@ -1968,39 +2043,76 @@ def _on_source_catalog(win: Any, source: str, catalog: Any) -> None:
                 label = f"OpenCode · {entry.provider}/{entry.model_id} · {status}"
                 data = ("opencode_catalog", f"{entry.provider}/{entry.model_id}")
             selector.addItem(label, data)
-            selector.setItemData(selector.count() - 1, source, provenance_role)
+            pos = selector.count() - 1
+            selector.setItemData(pos, source, provenance_role)
+            if zero_only:
+                selector.setItemData(pos, True, Qt.ItemDataRole.UserRole + 3)
+            selector.setItemData(pos, tooltip or label, Qt.ItemDataRole.ToolTipRole)
         selector.setCurrentIndex(0)
     finally:
         selector.blockSignals(previous_blocked)
     cards = getattr(win, "topcards", None)
     if cards is not None:
-        cards.interpreter_status.setText(
-            f"{source}: {len(catalog.models)} modelos del catálogo · "
-            f"{catalog.note} Selecciona uno; aún no se ha enviado ningún prompt."
-        )
+        if zero_only:
+            message = (
+                f"Hermes: {len(entries)} con tarifa 0/0 publicada. Abre el selector y elige uno. "
+                "Tu plan y cuota no se han comprobado."
+                if entries else
+                "Hermes no anuncia modelos en el filtro 0/0. No se muestran alternativas "
+                "automáticamente; puedes consultar el catálogo completo aparte."
+            )
+        else:
+            message = (
+                f"{source}: {len(entries)} modelos del catálogo · "
+                f"{catalog.note} Abre el selector para verlos. No se ha enviado ningún prompt."
+            )
+        cards.interpreter_status.setText(message)
     refresh = getattr(win, "refresh_model_state", None)
     if callable(refresh):
         refresh()
 
 
-def _on_source_catalog_error(win: Any, source: str, error: str) -> None:
+def _on_source_catalog_error(win: Any, source: str, error: str, *, zero_only: bool = False) -> None:
     selector = getattr(win, "interpreter_selector", None)
     if selector is None:
         return
     try:
-        if selector.currentData() != f"source:{source}":
+        key = "source:hermes-free" if zero_only else f"source:{source}"
+        if selector.currentData() != key:
             return
-        selector.setCurrentIndex(0)
+        discarded = [(i, selector.itemData(i, Qt.ItemDataRole.UserRole + 1))
+                     for i in range(selector.count() - 1, -1, -1)]
+        previous_blocked = selector.blockSignals(True)
+        try:
+            selector.setCurrentIndex(0)
+            for i, origin in discarded:
+                if origin == source:
+                    selector.removeItem(i)
+        finally:
+            selector.blockSignals(previous_blocked)
     except RuntimeError:
         return  # window closed before the worker finished
     cards = getattr(win, "topcards", None)
     if cards is not None:
-        # Worker error can include a traceback. Never display environment data.
-        cards.interpreter_status.setText(
-            f"{source}: servicio local no disponible. "
-            "Hermes: hermes proxy start; OpenCode: opencode serve; "
-            "Ollama: iniciar Ollama. No se envió ningún prompt."
-        )
+        # Worker error can include a traceback; only our status markers leave it.
+        status = error.partition(":")[0]
+        if status in {"CATALOG_HTTP_401", "CATALOG_HTTP_403"}:
+            message = "El catálogo pidió autenticación. Revisa la sesión en el proveedor; no pegues claves aquí."
+        elif status == "CATALOG_HTTP_429":
+            message = "El proveedor limitó la consulta. Espera y actualiza el catálogo."
+        elif status in {"CATALOG_HTTP_404", "CATALOG_HTTP_405", "CATALOG_HTTP_410"}:
+            message = "El servicio responde, pero no ofrece la ruta de catálogo esperada."
+        else:
+            actions = {
+                "hermes": "En Terminal o PowerShell, ejecuta hermes proxy start.",
+                "opencode": "En Terminal, ejecuta opencode serve --hostname 127.0.0.1 --port 4096.",
+                "ollama": "Abre Ollama en este equipo.",
+            }
+            message = "Servicio local no disponible o catálogo inválido. " + actions.get(source, "")
+        cards.interpreter_status.setText(f"{source}: {message} No se envió ningún prompt.")
+    refresh = getattr(win, "refresh_model_state", None)
+    if callable(refresh):
+        refresh()
 
 
 def _editable_model_settings_bytes(raw_bytes: bytes | None) -> bool:
@@ -2164,6 +2276,49 @@ def _activate_ollama_choice(win: Any, model_id: str) -> bool:
     return True
 
 
+def _queue_source_catalog(win: Any, source: str, generation: int, zero_only: bool) -> None:
+    """One GET job per source; replay only the last still-relevant intent."""
+    from ..interpreter_sources import discover_models
+
+    jobs = getattr(win, "_catalog_jobs", None)
+    if jobs is None:
+        win._catalog_jobs = jobs = {}
+    if source in jobs:
+        jobs[source]["pending"] = (generation, zero_only)
+        return
+    job: dict[str, Any] = {"pending": None}
+    jobs[source] = job
+
+    def complete(ok: bool, result: Any) -> None:
+        jobs.pop(source)
+        current = getattr(win, "_model_source_generation", -1)
+        pending = job["pending"]
+        if pending is not None and pending[0] == current:
+            _queue_source_catalog(win, source, *pending)
+            return
+        if current == generation:
+            callback = _on_source_catalog if ok else _on_source_catalog_error
+            callback(win, source, result, zero_only=zero_only)
+
+    worker = Worker(lambda: discover_models(source))
+    _connect_view_result(
+        win, worker, lambda: jobs.get(source) is job,
+        lambda catalog: complete(True, catalog), lambda error: complete(False, error),
+    )
+    try:
+        _start_worker(win, worker)
+    except RuntimeError:
+        complete(False, "El catálogo no pudo iniciarse.")
+
+
+def invalidate_model_catalog(win: Any) -> None:
+    """Closing the window ignores in-flight replies without claiming to abort them."""
+    win._model_source_generation = getattr(win, "_model_source_generation", 0) + 1
+    jobs = getattr(win, "_catalog_jobs", None)
+    if jobs is not None:
+        jobs.clear()
+
+
 def _on_interpreter_changed(win: Any, index: int) -> None:
     """Switch source/catalog without copying credentials or auto-running a model."""
     selector = getattr(win, "interpreter_selector", None)
@@ -2182,24 +2337,22 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
     win._model_source_generation = generation
     if isinstance(data, str) and data.startswith("source:"):
         source = data.split(":", 1)[1]
+        zero_only = source == "hermes-free"
+        if zero_only:
+            source = "hermes"
+        # Hide older entries immediately, including while a new GET is pending.
+        blocked = selector.blockSignals(True)
+        try:
+            for i in range(selector.count() - 1, -1, -1):
+                if selector.itemData(i, Qt.ItemDataRole.UserRole + 1) == source:
+                    selector.removeItem(i)
+        finally:
+            selector.blockSignals(blocked)
         if cards is not None:
             cards.interpreter_status.setText(
                 f"{source} · consultando catálogo local (solo GET, sin inferencia)…"
             )
-        from ..interpreter_sources import discover_models
-
-        worker = Worker(lambda: discover_models(source))
-        worker.signals.done.connect(
-            lambda catalog: _on_source_catalog(win, source, catalog)
-            if getattr(win, "_model_source_generation", -1) == generation
-            else None
-        )
-        worker.signals.fail.connect(
-            lambda error: _on_source_catalog_error(win, source, error)
-            if getattr(win, "_model_source_generation", -1) == generation
-            else None
-        )
-        _start_worker(win, worker)
+        _queue_source_catalog(win, source, generation, zero_only)
         refresh_labels()
         return
     if isinstance(data, (tuple, list)) and len(data) == 2:

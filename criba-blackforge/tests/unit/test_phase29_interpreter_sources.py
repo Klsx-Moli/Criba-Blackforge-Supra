@@ -182,3 +182,57 @@ def test_model_id_never_contains_rich_text_or_control_chars(monkeypatch, label):
     assert [m.model_id for m in sources.discover_models("hermes").models] == [
         "normal:1"
     ]
+
+
+def test_hermes_current_tariff_fail_closed(monkeypatch):
+    inline = """{"data":[
+        {"id":"live/text","pricing":{"prompt":"0.0000","completion":"0.0"}},
+        {"id":"looks-free:free"},
+        {"id":"paid","pricing":{"prompt":"0","completion":"0.1"}},
+        {"id":"partial","pricing":{"prompt":"0"}},
+        {"id":"request-fee","pricing":{"prompt":0,"completion":0,"request":"0.01"}},
+        {"id":"boolean","pricing":{"prompt":false,"completion":0}},
+        {"id":"underflow","pricing":{"prompt":1e-9999,"completion":0}},
+        {"id":"embedding","pricing":{"prompt":0,"completion":0},
+         "endpoints":["/api/v1/embeddings"]},
+        {"id":"conflict","pricing":{"prompt":0,"completion":0}},
+        {"id":"conflict","pricing":{"prompt":0,"completion":1}}
+    ]}"""
+    monkeypatch.setattr(sources, "_get_local_json", lambda _: sources._strict_json(inline.encode()))
+    catalog = sources.discover_models("hermes")
+    assert [m.model_id for m in catalog.models if m.zero_price_reported] == ["live/text"]
+
+
+def test_opencode_uses_current_pair_only_when_legacy_route_missing(monkeypatch):
+    calls = []
+
+    def fixture(route):
+        from urllib.error import HTTPError
+        calls.append(route)
+        if route == "opencode":
+            raise HTTPError(sources._URLS[route], 404, "fixture", {}, None)
+        leaf = [{"id": "p", "activation": "enabled"}] if route.endswith("providers") else [
+            {"id": "shown-alias", "modelID": "actual-upstream", "enabled": True, "providerID": "p"}
+        ]
+        return {"location": {"directory": r"C:\private"}, "data": leaf}
+
+    monkeypatch.setattr(sources, "_get_local_json", fixture)
+    result = sources.discover_models("opencode")
+    assert calls == ["opencode", "opencode-v2-providers", "opencode-v2-models"]
+    assert [(m.provider, m.model_id, m.connected_reported) for m in result.models] == [
+        ("p", "shown-alias", False)
+    ]
+
+
+@pytest.mark.parametrize("code", [301, 401, 403, 429, 500])
+def test_opencode_does_not_retry_auth_redirect_or_server_failures(monkeypatch, code):
+    from urllib.error import HTTPError
+
+    def fixture(route):
+        assert route == "opencode"
+        raise HTTPError(sources._URLS[route], code, "never show response", {}, None)
+
+    monkeypatch.setattr(sources, "_get_local_json", fixture)
+    with pytest.raises(ValueError) as error:
+        sources.discover_models("opencode")
+    assert "never show response" not in str(error.value)

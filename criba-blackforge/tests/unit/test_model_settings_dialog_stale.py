@@ -268,3 +268,24 @@ def test_model_dialog_displays_path_disagreement_without_disclosing_paths(
     finally:
         dlg.close()
         app.processEvents()
+
+
+def test_probe_result_does_not_claim_success_for_edited_profile(app, tmp_path, monkeypatch):
+    from criba.ui import model_settings_dialog as msd
+
+    monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "models.json"))
+    queued = []
+    monkeypatch.setattr(msd, "_start_worker", lambda _dialog, worker: queued.append(worker))
+    dialog = ModelSettingsDialog()
+    try:
+        dialog.model_edit.setText("profile-a")
+        dialog.test_button.click()
+        assert queued and not dialog.test_button.isEnabled()
+        dialog.model_edit.setText("profile-b")
+        queued[-1].signals.done.emit("profile-a passed")
+        assert dialog.test_button.isEnabled()
+        assert "perfil cambió" in dialog.status_label.text()
+        assert "passed" not in dialog.status_label.text()
+    finally:
+        dialog.close()
+        app.processEvents()

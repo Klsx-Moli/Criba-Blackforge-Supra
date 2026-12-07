@@ -380,6 +380,9 @@ def _icon_pixmap(kind: str, size: int = 18, color: str = ACCENT) -> QPixmap:
             p.drawLine(QPointF(*nodes[a]), QPointF(*nodes[b]))
         for x, y in nodes:
             p.drawEllipse(QPointF(x, y), s * 0.11, s * 0.11)
+    elif kind == "search":
+        p.drawEllipse(QPointF(s * 0.41, s * 0.40), s * 0.25, s * 0.25)
+        p.drawLine(QPointF(s * 0.60, s * 0.59), QPointF(s * 0.83, s * 0.82))
     elif kind == "globe":
         p.drawEllipse(QPointF(c, c), s * 0.38, s * 0.38)
         p.drawEllipse(QRectF(c - s * 0.16, c - s * 0.38, s * 0.32, s * 0.76))
@@ -763,26 +766,24 @@ class HeaderWidget(QWidget):
             label = _selected_interpreter_label(self.win)
         except Exception:
             pass
+        display = f"  {_t('shadow.modelo')} · {label}"
         self.model_btn.setText(
-            "  Cargar modelo" if label == "Cargar modelo"
-            else f"  {_t('shadow.modelo')} · {label}"
+            "  Cargar modelo" if label == "Cargar modelo" else
+            self.model_btn.fontMetrics().elidedText(display, Qt.TextElideMode.ElideRight, 205)
         )
-        self.model_btn.setToolTip(f"Modelo seleccionado: {label}; disponibilidad al generar")
+        self.model_btn.setToolTip(f"Cargar un archivo GGUF · Selección actual: {label}")
 
     def _open_modelos(self) -> None:
-        """The header's Cargar modelo opens the actual Shadow source picker."""
-        selector = getattr(self.win, "interpreter_selector", None)
-        if selector is not None and selector.isEnabled():
-            selector.setFocus()
-            selector.showPopup()
+        """Load a GGUF file; online/local catalogs remain in Generación."""
+        from criba.ui.gguf_loader import open_gguf_loader
+
+        if not open_gguf_loader(self.win):
             return
-        # The local profile editor remains available from sidebar Modelos.
-        actions.on_modelos(self.win)
-        refresh = getattr(self.win, "refresh_model_state", None)
-        if callable(refresh):
-            refresh()
-        else:
-            self.refresh_model_label()
+        selector = self.win.interpreter_selector
+        index = selector.findData("local_llama")
+        if index >= 0:
+            selector.setCurrentIndex(index)
+        actions._refresh_interpreter_selector(self.win)
 
     # ------------------------------------------------- campana (real)
     def refresh_notifications(self) -> None:
@@ -822,6 +823,26 @@ class HeaderWidget(QWidget):
 # Top cards — 4 tarjetas
 # ---------------------------------------------------------------------------
 
+class InterpreterCombo(QComboBox):
+    """Keep the compact header while giving long catalog IDs room in the popup."""
+
+    def showPopup(self) -> None:
+        view = self.view()
+        view.setTextElideMode(Qt.TextElideMode.ElideNone)
+        view.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        metrics = view.fontMetrics()
+        measured = max(
+            (metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())),
+            default=0,
+        ) + 56
+        screen = self.screen()
+        maximum = screen.availableGeometry().width() - 48 if screen else 720
+        view.setMinimumWidth(max(self.width(), min(measured, maximum, 780)))
+        super().showPopup()
+
+
+
 class TopCardsWidget(QWidget):
     def __init__(self, win: ShadowWindow) -> None:
         super().__init__()
@@ -860,26 +881,55 @@ class TopCardsWidget(QWidget):
         motor_lbl = QLabel("⚙ Motor determinista")
         bind_text(motor_lbl, "shadow.motor")
         l2.addWidget(motor_lbl)
+        hermes_hint = bind_text(QLabel(), "model.hint")
+        hermes_hint.setWordWrap(True)
+        hermes_hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        hermes_hint.setProperty("caption", True)
+        l2.addWidget(hermes_hint)
         selector_row = QHBoxLayout()
-        selector_label = QLabel("Intérprete:")
-        selector_label.setProperty("caption", True)
-        selector_row.addWidget(selector_label)
-        self.interpreter_selector = QComboBox()
+        self.interpreter_selector = InterpreterCombo()
+        self.interpreter_selector.setAccessibleName(_t("model.interpreter"))
         # F29: no auto-select a stale, paid or otherwise unavailable model.
         # Provider lists are retrieved by explicit operator action, GET-only.
         self.interpreter_selector.addItem("Cargar modelo", None)
-        self.interpreter_selector.addItem("Hermes · conectar / modelos", "source:hermes")
-        self.interpreter_selector.addItem("OpenCode · explorar proveedores", "source:opencode")
-        self.interpreter_selector.addItem("Ollama · modelos locales", "source:ollama")
+        source_labels = {
+            "source:hermes-free": "model.hermes.free",
+            "source:hermes": "model.hermes.all",
+            "source:opencode": "model.opencatalog",
+            "source:ollama": "model.ollamacatalog",
+        }
+        for source, key in source_labels.items():
+            self.interpreter_selector.addItem(_t(key), source)
         self.interpreter_selector.addItem("GGUF local · configurar perfil", "local_llama")
         self.interpreter_selector.setToolTip(
-            "Selecciona el origen para consultar modelos. "
-            "No se copian claves ni tokens OAuth; ninguna consulta genera inferencia."
+            "Para Hermes: ejecuta hermes proxy start en Terminal o PowerShell "
+            "y deja esa ventana abierta. Shadow solo consulta el catálogo al elegir el origen."
         )
         self.interpreter_selector.currentIndexChanged.connect(
             lambda idx: actions._on_interpreter_changed(win, idx)
         )
         selector_row.addWidget(self.interpreter_selector, stretch=1)
+        self.catalog_search = QPushButton()
+        self.catalog_search.setIcon(QIcon(_icon_pixmap("search", 16)))
+        self.catalog_search.setFixedSize(32, 32)
+        def refresh_source_strings() -> None:
+            self.catalog_search.setAccessibleName(_t("model.search"))
+            self.catalog_search.setToolTip(_t("model.search.hint"))
+            self.interpreter_selector.setAccessibleName(_t("model.interpreter"))
+            for source, key in source_labels.items():
+                index = self.interpreter_selector.findData(source)
+                if index >= 0:
+                    self.interpreter_selector.setItemText(index, _t(key))
+            self.interpreter_selector.setItemData(
+                self.interpreter_selector.findData("source:hermes-free"),
+                _t("model.free.help"), Qt.ItemDataRole.ToolTipRole,
+            )
+
+        bind_callback(refresh_source_strings)
+        refresh_source_strings()
+        self.catalog_search.setEnabled(False)
+        self.catalog_search.clicked.connect(lambda: actions.on_search_interpreter_catalog(win))
+        selector_row.addWidget(self.catalog_search)
         l2.addLayout(selector_row)
 
         controls_row = QHBoxLayout()
@@ -1865,6 +1915,11 @@ class ShadowWindow(QMainWindow):
         """Refresca cabecera y pie con el perfil real (una sola fuente)."""
         self.header.refresh_model_label()
         self.footer.refresh_model_state()
+        from criba.ui.actions import _interpreter_catalog_rows
+
+        self.topcards.catalog_search.setEnabled(
+            self.interpreter_selector.isEnabled() and bool(_interpreter_catalog_rows(self))
+        )
 
     # ------------------------------------------------------------------
     # Runtime truth (§12/§15/§16/§39): una sola fuente de estado
@@ -1934,6 +1989,7 @@ class ShadowWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:
         super().closeEvent(event)
         if event.isAccepted() and self.__dict__.get("_ctx") is not None:
+            actions.invalidate_model_catalog(self)
             actions.invalidate_criba_view_work(self)
             self._supra_health_token = None
 
