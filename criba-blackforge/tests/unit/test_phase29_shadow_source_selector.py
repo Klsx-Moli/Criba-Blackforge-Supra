@@ -1182,3 +1182,95 @@ def test_catalog_coalesces_same_source_and_ignores_outdated_reply(win, monkeypat
     assert [str(text) for _, text, _ in actions._interpreter_catalog_rows(win)] == [
         "fixture/latest · 0/0"
     ]
+
+
+def test_catalog_offline_shows_copyable_hermes_help_and_retries_once(win, app, monkeypatch):
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _, worker: workers.append(worker))
+    selector = win.interpreter_selector
+    selector.setCurrentIndex(selector.findData("source:hermes-free"))
+    workers[0].signals.fail.emit("Connection failed: secret-do-not-display")
+    dialog = win._source_help_dialog
+    assert dialog.isVisible()
+    from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton
+
+    assert not any("secret-do-not-display" in x.text() for x in dialog.findChildren(QLabel))
+    command = dialog.findChild(QLineEdit, "sourceHelpCommand")
+    assert command.isReadOnly() and command.text() == "hermes proxy start"
+    clipboard = app.clipboard()
+    previous = clipboard.text()
+    try:
+        dialog.findChild(QPushButton, "sourceHelpCopy").click()
+        assert clipboard.text() == "hermes proxy start"
+    finally:
+        clipboard.setText(previous)
+    assert len(workers) == 1
+    dialog.findChild(QPushButton, "sourceHelpRetry").click()
+    assert len(workers) == 2
+    assert win._source_help_dialog is None
+    assert selector.currentData() == "source:hermes-free"
+
+
+def test_empty_free_catalog_never_switches_until_operator_chooses_full(win, monkeypatch):
+    from PySide6.QtWidgets import QLineEdit, QPushButton
+
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _, worker: workers.append(worker))
+    selector = win.interpreter_selector
+    selector.setCurrentIndex(selector.findData("source:hermes-free"))
+    workers[0].signals.done.emit(SourceCatalog("hermes", (), "fixture"))
+    dialog = win._source_help_dialog
+    assert selector.currentData() is None
+    assert dialog.findChild(QLineEdit, "sourceHelpCommand") is None
+    assert len(workers) == 1
+    dialog.findChild(QPushButton, "sourceHelpFull").click()
+    assert selector.currentData() == "source:hermes"
+    assert len(workers) == 2
+
+
+def test_opencode_unauthorized_has_no_insecure_start_suggestion_and_closes(win, monkeypatch):
+    from PySide6.QtWidgets import QLineEdit
+
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _, worker: workers.append(worker))
+    selector = win.interpreter_selector
+    selector.setCurrentIndex(selector.findData("source:opencode"))
+    workers[0].signals.fail.emit("CATALOG_HTTP_401: secret")
+    dialog = win._source_help_dialog
+    assert dialog.isVisible()
+    assert dialog.findChild(QLineEdit, "sourceHelpCommand") is None
+    win.close()
+    assert win._source_help_dialog is None
+
+
+def test_opencode_unavailable_command_binds_only_loopback(win, monkeypatch):
+    from PySide6.QtWidgets import QLineEdit
+
+    workers = []
+    monkeypatch.setattr(actions, "_start_worker", lambda _, worker: workers.append(worker))
+    selector = win.interpreter_selector
+    selector.setCurrentIndex(selector.findData("source:opencode"))
+    workers[0].signals.fail.emit("unavailable")
+    command = win._source_help_dialog.findChild(QLineEdit, "sourceHelpCommand")
+    assert command.text() == "opencode serve --hostname 127.0.0.1 --port 4096"
+
+
+def test_header_cargar_modelo_opens_file_picker_and_cancel_leaves_models_unchanged(
+    win, monkeypatch
+):
+    from criba.ui import gguf_loader
+
+    config = Path(os.environ["CRIBA_MODEL_CONFIG"])
+    assert not config.exists()
+    seen = []
+
+    def cancel(parent, _title, _directory, file_filter):
+        seen.append((parent, file_filter))
+        return "", ""
+
+    monkeypatch.setattr(gguf_loader.QFileDialog, "getOpenFileName", cancel)
+    win.header.model_btn.click()
+    assert len(seen) == 1
+    assert seen[0][0] is win and "*.gguf" in seen[0][1]
+    assert not config.exists()
+    assert win.interpreter_selector.currentData() is None

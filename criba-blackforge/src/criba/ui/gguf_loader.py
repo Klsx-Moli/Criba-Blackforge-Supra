@@ -216,7 +216,12 @@ def open_gguf_loader(parent: QWidget) -> bool:
             return False
         ok, message = _import_dialog(parent, path, tag)
         if not ok:
-            QMessageBox.warning(parent, "Ollama local", message)
+            QMessageBox.warning(
+                parent, "Ollama local · qué hacer ahora",
+                f"{message}\n\nSi Ollama está cerrado, ábrelo desde Inicio. "
+                "Antes de volver a importar, revisa «Ollama · modelos locales» para "
+                "comprobar si la etiqueta ya existe. No se activó ningún perfil.",
+            )
             return False
         profile = ModelProfile(
             name=name,

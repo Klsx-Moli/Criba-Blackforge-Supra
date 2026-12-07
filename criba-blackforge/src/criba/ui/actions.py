@@ -2010,6 +2010,32 @@ def on_search_interpreter_catalog(win: Any) -> None:
         return
 
 
+def _show_source_help(win: Any, source: str, reason: str, zero_only: bool) -> None:
+    from .model_source_help import open_source_help
+
+    generation = getattr(win, "_model_source_generation", 0)
+
+    def choose(key: str) -> None:
+        if generation != getattr(win, "_model_source_generation", 0):
+            return
+        selector = win.interpreter_selector
+        if not selector.isEnabled():
+            return
+        index = selector.findData(key)
+        if index >= 0:
+            selector.setCurrentIndex(index)
+
+    key = "source:hermes-free" if zero_only else f"source:{source}"
+
+    def retry() -> None:
+        choose(key)
+
+    def full() -> None:
+        choose("source:hermes")
+
+    open_source_help(win, source, reason, retry, full if reason == "free" else None)
+
+
 def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool = False) -> None:
     """Install read-only catalog entries; selection still requires an explicit click."""
     selector = getattr(win, "interpreter_selector", None)
@@ -2070,6 +2096,8 @@ def _on_source_catalog(win: Any, source: str, catalog: Any, *, zero_only: bool =
     refresh = getattr(win, "refresh_model_state", None)
     if callable(refresh):
         refresh()
+    if not entries:
+        _show_source_help(win, source, "free" if zero_only else "empty", zero_only)
 
 
 def _on_source_catalog_error(win: Any, source: str, error: str, *, zero_only: bool = False) -> None:
@@ -2092,27 +2120,22 @@ def _on_source_catalog_error(win: Any, source: str, error: str, *, zero_only: bo
             selector.blockSignals(previous_blocked)
     except RuntimeError:
         return  # window closed before the worker finished
+    # Only stable status markers leave the worker; no raw traceback in the dialog.
+    status = error.partition(":")[0]
+    reason, message = {
+        "CATALOG_HTTP_401": ("auth", "El catálogo pidió autenticación."),
+        "CATALOG_HTTP_403": ("auth", "El catálogo pidió autorización."),
+        "CATALOG_HTTP_429": ("rate", "El proveedor limitó la consulta."),
+    }.get(status, ("unavailable", "No se pudo consultar el catálogo local."))
+    if status in {"CATALOG_HTTP_404", "CATALOG_HTTP_405", "CATALOG_HTTP_410"}:
+        reason, message = "route", "No se encontró la ruta de catálogo."
     cards = getattr(win, "topcards", None)
     if cards is not None:
-        # Worker error can include a traceback; only our status markers leave it.
-        status = error.partition(":")[0]
-        if status in {"CATALOG_HTTP_401", "CATALOG_HTTP_403"}:
-            message = "El catálogo pidió autenticación. Revisa la sesión en el proveedor; no pegues claves aquí."
-        elif status == "CATALOG_HTTP_429":
-            message = "El proveedor limitó la consulta. Espera y actualiza el catálogo."
-        elif status in {"CATALOG_HTTP_404", "CATALOG_HTTP_405", "CATALOG_HTTP_410"}:
-            message = "El servicio responde, pero no ofrece la ruta de catálogo esperada."
-        else:
-            actions = {
-                "hermes": "En Terminal o PowerShell, ejecuta hermes proxy start.",
-                "opencode": "En Terminal, ejecuta opencode serve --hostname 127.0.0.1 --port 4096.",
-                "ollama": "Abre Ollama en este equipo.",
-            }
-            message = "Servicio local no disponible o catálogo inválido. " + actions.get(source, "")
         cards.interpreter_status.setText(f"{source}: {message} No se envió ningún prompt.")
     refresh = getattr(win, "refresh_model_state", None)
     if callable(refresh):
         refresh()
+    _show_source_help(win, source, reason, zero_only)
 
 
 def _editable_model_settings_bytes(raw_bytes: bytes | None) -> bool:
@@ -2313,6 +2336,9 @@ def _queue_source_catalog(win: Any, source: str, generation: int, zero_only: boo
 
 def invalidate_model_catalog(win: Any) -> None:
     """Closing the window ignores in-flight replies without claiming to abort them."""
+    from .model_source_help import close_source_help
+
+    close_source_help(win)
     win._model_source_generation = getattr(win, "_model_source_generation", 0) + 1
     jobs = getattr(win, "_catalog_jobs", None)
     if jobs is not None:
@@ -2321,6 +2347,9 @@ def invalidate_model_catalog(win: Any) -> None:
 
 def _on_interpreter_changed(win: Any, index: int) -> None:
     """Switch source/catalog without copying credentials or auto-running a model."""
+    from .model_source_help import close_source_help
+
+    close_source_help(win)
     selector = getattr(win, "interpreter_selector", None)
     if selector is None:
         return

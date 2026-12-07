@@ -96,6 +96,7 @@ class ModelSettingsDialog(QDialog):
             "border-radius:10px; }"
             "QLabel#modelTitle { font-size:22px; font-weight:700; color:#eef8ff; }"
             "QLabel#modelHint { color:#99abc0; }"
+            "QLabel#modelDraftGuide { color:#e9f1fb; background:#1b2b3d; padding:8px; }"
             "QLabel#modelStatus { color:#67d9ff; padding:8px; }"
             "QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox,QListWidget { "
             "background:#0c131d; color:#eef6ff; border:1px solid #344a63; "
@@ -134,6 +135,12 @@ class ModelSettingsDialog(QDialog):
         hint.setWordWrap(True)
         root.addWidget(title)
         root.addWidget(hint)
+        self.draft_guide = QLabel()
+        self.draft_guide.setObjectName("modelDraftGuide")
+        self.draft_guide.setTextFormat(Qt.TextFormat.PlainText)
+        self.draft_guide.setWordWrap(True)
+        self.draft_guide.hide()
+        root.addWidget(self.draft_guide)
 
         self.use_model = QCheckBox(
             "Usar el perfil activo al pulsar Generar en CRIBA o Ejecutar en BLACKFORGE"
@@ -325,14 +332,28 @@ class ModelSettingsDialog(QDialog):
         # The new active slot is selected in memory only. Saving the checkbox
         # explicitly controls runtime activation; a cancelled draft stays absent.
         self.use_model.setChecked(False)
-        self.status_label.setText(
-            "Perfil nuevo sin activar. Marca «Usar el perfil activo» para activarlo al guardar. "
-            + ("llama.cpp usa el archivo en su sitio. Si está en USB, déjalo conectado. "
-               "Indica tu llama-server y permite su arranque si lo quieres. "
-               "Si usas uno que ya está abierto, pon el alias exacto que anuncia."
-               if profile.backend == "llama_cpp" else
-               "Ollama ya registró la copia. Esta ventana no ha probado el modelo.")
+        self._refresh_draft_guide()
+
+    def _refresh_draft_guide(self) -> None:
+        if not hasattr(self, "_draft_previous_active"):
+            return
+        if self.backend_combo.currentData() == "llama_cpp":
+            text = (
+                "Para usar el GGUF: en la fila «llama-server», pulsa «Examinar…» y elige "
+                "llama-server.exe. Marca «Autoarranque» si quieres que Shadow lo inicie. "
+                "Si ya tienes un servidor local en marcha, indica su dirección y el "
+                "alias exacto que anuncia. Si el GGUF está en USB, déjalo conectado."
+            )
+        else:
+            text = (
+                "Para usar el modelo: mantén Ollama abierto. Comprueba en «Modelo / alias» "
+                "el nombre que Ollama registró. Copiar el archivo no prueba el modelo."
+            )
+        self.draft_guide.setText(
+            text + "\nPara activarlo, marca «Usar el perfil activo» y pulsa "
+            "«Guardar configuración». Si solo quieres conservarlo, guarda sin marcar."
         )
+        self.draft_guide.show()
 
     def _profile_by_id(self, profile_id: str) -> ModelProfile | None:
         return next(
@@ -409,6 +430,7 @@ class ModelSettingsDialog(QDialog):
         self.gguf_row.setEnabled(llama_cpp)
         self.server_row.setEnabled(llama_cpp)
         self.auto_start.setEnabled(llama_cpp)
+        self._refresh_draft_guide()
         if not self._loading:
             expected = (
                 "http://127.0.0.1:8080" if llama_cpp else "http://127.0.0.1:11434"

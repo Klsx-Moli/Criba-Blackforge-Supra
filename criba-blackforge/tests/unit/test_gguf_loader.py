@@ -135,6 +135,9 @@ def test_saving_draft_preserves_old_active_unless_enabled(host, model, tmp_path,
     dialog = ModelSettingsDialog(host)
     dialog.seed_local_draft(draft)
     assert dialog.gguf_edit.text() == str(model)
+    assert "llama-server.exe" in dialog.draft_guide.text()
+    assert "Guardar configuración" in dialog.draft_guide.text()
+    assert not dialog.auto_start.isChecked()
     assert not dialog.use_model.isChecked()
     assert load_model_settings(dst).active_profile_id == old_id
     dialog.use_model.setChecked(activate)
