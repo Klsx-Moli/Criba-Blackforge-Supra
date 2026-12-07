@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from html import escape
 
-from .models import ProjectPosture, current_authoritative_execution
+from .models import ProjectPosture, StrategyCandidate, current_authoritative_execution
+
+
+def candidate_score_labels(candidate: StrategyCandidate | None) -> tuple[str, str]:
+    """Keep unknown scores distinct from an observed numeric zero in both exports."""
+    if candidate is None:
+        return "NOT_EVALUATED", "NOT_EVALUATED"
+    return f"{candidate.feasibility_score:.2f}", f"{candidate.divergence_score:.2f}"
 
 
 def generate_svg_architecture(posture: ProjectPosture) -> str:
@@ -70,6 +77,7 @@ def export_full_html_dossier(posture: ProjectPosture) -> str:
     svg = generate_svg_architecture(posture)
     decomp = posture.decomposition
     cand = posture.selected_candidate
+    feasibility, divergence = candidate_score_labels(cand)
     out = posture.final_output
     h0 = out.get("null_hypothesis_h0") if out else None
     h0_status = out.get("h0_evaluation_status", "NOT_EVALUATED") if out else "NOT_EVALUATED"
@@ -125,7 +133,7 @@ def export_full_html_dossier(posture: ProjectPosture) -> str:
   <div class="card">
     <h3>{pathway_name} <span class="badge">{paradigm_type}</span></h3>
     <p><strong>Hypothesis:</strong> {hypothesis}</p>
-    <p><strong>Feasibility:</strong> {cand.feasibility_score if cand else 0.0:.2f} | <strong>Divergence:</strong> {cand.divergence_score if cand else 0.0:.2f}</p>
+    <p><strong>Feasibility:</strong> {feasibility} | <strong>Divergence:</strong> {divergence}</p>
   </div>
 
   <h2>Empirical Falsification Hypothesis (H0)</h2>

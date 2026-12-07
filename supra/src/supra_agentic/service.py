@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .dossier import export_full_html_dossier
+from .dossier import candidate_score_labels, export_full_html_dossier
 from .mcp_handler import handle_mcp_jsonrpc_request
 from .models import current_authoritative_execution
 from .providers import ProviderError, get_provider, provider_names
@@ -921,9 +921,10 @@ def export_technical_dossier(project_id: str, request: Request) -> dict[str, Any
     cand = posture.selected_candidate
     ver = posture.verification
     out = posture.final_output
+    feasibility, divergence = candidate_score_labels(cand)
     confidence_text = f"{ver.confidence_score:.2f}" if ver else "N/A"
     verification_text = ver.verdict if ver else "NOT_EVALUATED"
-    verification_scope = ver.verification_scope if ver else "TEXTUAL_STRATEGY_COVERAGE"
+    verification_scope = ver.verification_scope if ver else "NOT_EVALUATED"
     h0_text = out.get("null_hypothesis_h0", "NOT_SPECIFIED") if out else "NOT_SPECIFIED"
     h0_status = out.get("h0_evaluation_status", "NOT_EVALUATED") if out else "NOT_EVALUATED"
     scientific_status = out.get("scientific_status", "NOT_VALIDATED") if out else "NOT_VALIDATED"
@@ -956,7 +957,7 @@ def export_technical_dossier(project_id: str, request: Request) -> dict[str, Any
             f"- **Pathway:** {cand.pathway_name if cand else 'N/A'}",
             f"- **Paradigm:** `{cand.paradigm_type if cand else 'N/A'}`",
             f"- **Hypothesis:** {cand.hypothesis if cand else 'N/A'}",
-            f"- **Feasibility:** {cand.feasibility_score if cand else 0.0:.2f} | **Divergence:** {cand.divergence_score if cand else 0.0:.2f}",
+            f"- **Feasibility:** {feasibility} | **Divergence:** {divergence}",
             "",
             "## 3. Strategy Coverage & Restricted Execution Telemetry",
             f"- **Coverage Verdict:** `{verification_text}` (Coverage fraction: {confidence_text})",
