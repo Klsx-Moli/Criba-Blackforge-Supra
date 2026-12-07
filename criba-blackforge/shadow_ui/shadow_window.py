@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QTableView,
+    QTabBar,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -1159,6 +1160,8 @@ class CandidatesWidget(QWidget):
         # La pestaña "Interpretación" es la primera y la visible por defecto.
         self.output_tabs = QTabWidget()
         self.output_tabs.setDocumentMode(True)
+        self.output_tabs.setUsesScrollButtons(True)
+        self.output_tabs.setElideMode(Qt.TextElideMode.ElideRight)
         self.interpretation_output = QPlainTextEdit()
         self.interpretation_output.setReadOnly(True)
         self.interpretation_output.setProperty("interpretation_active", True)
@@ -1174,14 +1177,25 @@ class CandidatesWidget(QWidget):
         self.supra_output = QPlainTextEdit()
         self.supra_output.setReadOnly(True)
         self.supra_output.setPlaceholderText("Sin estado SUPRA recuperado todavía")
-        for label, widget in (
-            ("Interpretación", self.interpretation_output),
-            ("Salida bruta", self.raw_output),
-            ("Dossier", self.dossier_output),
-            ("SUPRA / GET", self.supra_output),
-        ):
+        output_pages = (
+            ("shadow.output.interpretacion", self.interpretation_output),
+            ("shadow.output.bruto", self.raw_output),
+            ("shadow.output.dossier", self.dossier_output),
+            ("shadow.output.supra", self.supra_output),
+        )
+        for key, widget in output_pages:
             widget.setMinimumHeight(300)
-            self.output_tabs.addTab(widget, label)
+            self.output_tabs.addTab(widget, _t(key))
+
+        def retitle_outputs() -> None:
+            for index, (key, widget) in enumerate(output_pages):
+                title = _t(key)
+                self.output_tabs.setTabText(index, title)
+                self.output_tabs.setTabToolTip(index, title)
+                widget.setAccessibleName(title)
+
+        bind_callback(retitle_outputs)
+        retitle_outputs()
 
         # Controles de lectura: las flechas son cuadrados translúcidos y el
         # guardado permanece a la vista antes de la zona de texto desplazable.
@@ -1225,7 +1239,6 @@ class CandidatesWidget(QWidget):
         save_idea.clicked.connect(lambda: actions.on_guardar(win))
         d_btn.addWidget(save_idea)
         interp_lay.addLayout(d_btn)
-        interp_lay.addWidget(self.output_tabs)
 
         # Botón "Más/Expandir" para detalles secundarios
         self.details_expanded = False
@@ -1235,8 +1248,10 @@ class CandidatesWidget(QWidget):
         self.mas_expandir_btn.setProperty("ghost", True)
         self.mas_expandir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mas_expandir_btn.clicked.connect(self._toggle_details)
-        bind_text(self.mas_expandir_btn, "shadow.mas_expandir")
+        bind_callback(self._refresh_details_toggle)
+        self._refresh_details_toggle()
         interp_lay.addWidget(self.mas_expandir_btn)
+        interp_lay.addWidget(self.output_tabs)
 
         lay.addWidget(interp_frame, stretch=3)
 
@@ -1302,25 +1317,28 @@ class CandidatesWidget(QWidget):
         table.horizontalHeader().setHighlightSections(False)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.view = table
-        d_lay.addWidget(table)
-
-        tabs = QTabWidget()
+        tabs = QTabBar()
         tabs.setDocumentMode(True)
+        tabs.setExpanding(False)
+        tabs.setUsesScrollButtons(True)
+        tabs.setElideMode(Qt.TextElideMode.ElideRight)
         for key in ("shadow.tab.ranking", "shadow.tab.top", "shadow.tab.eval",
                     "shadow.tab.exploracion"):
-            tabs.addTab(QWidget(), _t(key))
-        # Las pestañas no exponen setText por clave: se re-etiquetan al cambiar
-        # de idioma (QTabWidget.setTabText).
+            index = tabs.addTab(_t(key))
+            tabs.setTabToolTip(index, _t(key))
+        # Las pestañas no exponen setText por clave; se traducen en caliente.
         def _retitle_tabs() -> None:
             for i, key in enumerate(("shadow.tab.ranking", "shadow.tab.top",
                                      "shadow.tab.eval", "shadow.tab.exploracion")):
                 if i < tabs.count():
                     tabs.setTabText(i, _t(key))
+                    tabs.setTabToolTip(i, _t(key))
 
-        _I18N_CALLBACKS.append(_retitle_tabs)
+        bind_callback(_retitle_tabs)
         tabs.currentChanged.connect(lambda i: actions.on_tab_changed(win, i))
         self.tabs = tabs
         d_lay.addWidget(tabs)
+        d_lay.addWidget(table)
 
         footer_actions = QHBoxLayout()
         footer_actions.addStretch()
@@ -1508,26 +1526,33 @@ class CandidatesWidget(QWidget):
         self.detail_caption.setVisible(False)
         self.detail_chip.setVisible(True)
 
-    def _toggle_details(self) -> None:
-        """Alterna la visibilidad de los detalles secundarios (Más/Expandir)."""
-        self.details_expanded = not self.details_expanded
-        if self.details_expanded:
-            self.mas_expandir_btn.setText("Menos ▲")
-            # Mostrar todas las pestañas
-            self.output_tabs.setTabVisible(1, True)  # Salida bruta
-            self.output_tabs.setTabVisible(2, True)  # Dossier
-            self.output_tabs.setTabVisible(3, True)  # SUPRA / GET
-        else:
-            self.mas_expandir_btn.setText("Más ▼")
-            # Ocultar pestañas secundarias, mantener solo Interpretación
-            self.output_tabs.setTabVisible(1, False)
-            self.output_tabs.setTabVisible(2, False)
-            self.output_tabs.setTabVisible(3, False)
-            # Volver a la pestaña de interpretación
-            self.output_tabs.setCurrentIndex(0)
+    def _refresh_details_toggle(self) -> None:
+        key = "shadow.menos_expandir" if self.details_expanded else "shadow.mas_expandir"
+        self.mas_expandir_btn.setText(_t(key))
 
+    def show_output_tab(self, page: QWidget) -> None:
+        """Expose a returned artifact before making it the selected page."""
+        index = self.output_tabs.indexOf(page)
+        if index < 0:
+            return
+        if index > 0 and not self.details_expanded:
+            self._set_details_expanded(True)
+        self.output_tabs.setCurrentIndex(index)
+
+    def _set_details_expanded(self, expanded: bool) -> None:
+        self.details_expanded = expanded
+        self._refresh_details_toggle()
+        # Choose the visible fallback first; Qt otherwise may transiently jump
+        # through hidden pages as each individual tab is removed.
+        if not expanded:
+            self.output_tabs.setCurrentWidget(self.interpretation_output)
+        for index in range(1, self.output_tabs.count()):
+            self.output_tabs.setTabVisible(index, expanded)
         if self.interpretation_entries:
             self.show_interpreter_entry(self.interpretation_index)
+
+    def _toggle_details(self) -> None:
+        self._set_details_expanded(not self.details_expanded)
 
 
 # ---------------------------------------------------------------------------

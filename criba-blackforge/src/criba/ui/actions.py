@@ -2698,7 +2698,7 @@ def _on_supra_dossiers_done(
         candidates.supra_output.setPlainText(
             json.dumps(report, ensure_ascii=False, indent=2, default=str)
         )
-        candidates.output_tabs.setCurrentWidget(candidates.supra_output)
+        select_supra_tab(candidates)
     completed = sum(1 for item in runs if item.get("completion_status") == "COMPLETED")
     blocked = sum(1 for item in runs if item.get("completion_status") == "BLOCKED")
     sandbox_blocked = sum(
@@ -2840,7 +2840,7 @@ def _on_supra_batch_get_done(
         candidates.supra_output.setPlainText(
             json.dumps(result, ensure_ascii=False, indent=2, default=str)
         )
-        candidates.output_tabs.setCurrentWidget(candidates.supra_output)
+        select_supra_tab(candidates)
     _activity(win, "cyan" if view["state"] == "FRESH_JOURNALED" else "amber",
               "SUPRA lote GET-only: " + view["state"] +
               ". Recibo de planificación, no validación ni ejecución del mecanismo.")
@@ -3460,7 +3460,7 @@ def _start_reserved_supra_submission(
             json.dumps(dossier_payloads, ensure_ascii=False, indent=2)
         )
         candidates.supra_output.clear()
-        candidates.output_tabs.setCurrentWidget(candidates.dossier_output)
+        candidates.show_output_tab(candidates.dossier_output)
     r = win.refs
     r["ideaSummary"].setText(
         f"{len(dossier_payloads)} dossier(s) SUPRA preparados · enviando al servicio real…"
@@ -4049,7 +4049,7 @@ def on_supra_vertical(win: Any) -> None:
     if candidates is not None:
         candidates.dossier_output.setPlainText(json.dumps(dossier, ensure_ascii=False, indent=2))
         candidates.supra_output.clear()
-        candidates.output_tabs.setCurrentWidget(candidates.dossier_output)
+        candidates.show_output_tab(candidates.dossier_output)
     r = win.refs
     operation = "enviando planificación" if first_send else "consultando el intento sin reenviar"
     r["ideaSummary"].setText(
