@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -31,7 +32,7 @@ def probe_code():
     validator = next(node for node in probe.body if isinstance(node, ast.FunctionDef)
                      and node.name == "validate_project")
     module = ast.Module(body=[reader, validator], type_ignores=[])
-    namespace = {"Any": Any, "urllib": urllib, "json": json, "hashlib": hashlib,
+    namespace = {"Any": Any, "urllib": urllib, "http": http, "json": json, "hashlib": hashlib,
                  "os": os, "re": re}
     exec(compile(module, str(PATH), "exec"), namespace)
     return namespace

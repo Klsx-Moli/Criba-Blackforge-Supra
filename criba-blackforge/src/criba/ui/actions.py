@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import traceback
 from collections.abc import Callable
 from copy import deepcopy
@@ -22,7 +23,6 @@ from PySide6.QtGui import QColor
 from .. import __version__ as ENGINE_VERSION
 from ..engine import activate
 from .i18n import t as _t
-from .ranking import RankingModel
 from .supra_viewport import reveal_supra_viewport, select_supra_tab
 from .widgets import set_chip
 
@@ -46,6 +46,7 @@ class Worker(QRunnable):
         super().__init__()
         self.fn = fn
         self.signals = _Signals()
+        self._cbs_view_receiver: QObject | None = None
 
     def run(self) -> None:
         # `QThreadPool.globalInstance()` outlives the window that started the
@@ -73,6 +74,124 @@ class Worker(QRunnable):
                 self.signals.finished.emit()
             except RuntimeError:
                 return  # La ventana ya no existe; nadie escucha.
+
+
+class _ViewWork:
+    """Identity and cancellation for one foreground CRIBA view operation."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.cancel = Event()
+
+
+class _ViewResultReceiver(QObject):
+    """Own delivery on the window thread; ignore duplicate terminal events."""
+
+    def __init__(
+        self, win: Any, current: Callable[[], bool],
+        done: Callable[[Any], None], fail: Callable[[str], None],
+        progress: Callable[[Any], None] | None = None,
+    ) -> None:
+        super().__init__(win if isinstance(win, QObject) else None)
+        self._current = current
+        self._done = done
+        self._fail = fail
+        self._progress = progress
+        self._terminal = False
+
+    @Slot(object)
+    def progress(self, value: Any) -> None:
+        if not self._terminal and self._current() and self._progress is not None:
+            self._progress(value)
+
+    @Slot(object)
+    def done(self, value: Any) -> None:
+        self._deliver(self._done, value)
+
+    @Slot(str)
+    def fail(self, value: str) -> None:
+        self._deliver(self._fail, value)
+
+    def _deliver(self, callback: Callable[[Any], None], value: Any) -> None:
+        if self._terminal:
+            return
+        self._terminal = True
+        try:
+            if self._current():
+                callback(value)
+        finally:
+            self.deleteLater()
+
+
+def _connect_view_result(
+    win: Any, worker: Worker, current: Callable[[], bool],
+    done: Callable[[Any], None], fail: Callable[[str], None],
+    progress: Callable[[Any], None] | None = None,
+) -> None:
+    receiver = _ViewResultReceiver(win, current, done, fail, progress)
+    worker._cbs_view_receiver = receiver
+    worker.signals.done.connect(receiver.done)
+    worker.signals.fail.connect(receiver.fail)
+    if progress is not None:
+        worker.signals.progress.connect(receiver.progress)
+
+
+def _discard_enhancement(win: Any) -> None:
+    ticket = getattr(win, "_cbs_enhancement", None)
+    if ticket is not None:
+        win._cbs_enhancement = None
+        ticket.cancel.set()
+        packet = getattr(win, "packet", None)
+        semantic = packet.get("semantic_generation") if isinstance(packet, dict) else None
+        if isinstance(packet, dict) and isinstance(semantic, dict) and semantic.get(
+            "status"
+        ) == "pending":
+            packet["semantic_generation"] = {"status": "superseded"}
+
+
+def invalidate_criba_view_work(win: Any) -> None:
+    """Invalidate UI delivery without claiming to abort a request in flight."""
+    _discard_enhancement(win)
+    ticket = getattr(win, "_cbs_view_work", None)
+    if ticket is not None:
+        win._cbs_view_work = None
+        ticket.cancel.set()
+        if ticket.kind == "interpret":
+            win.interpreter_cancel_requested = True
+            _finish_invent_controls(win)
+
+
+def _begin_criba_view_work(win: Any, kind: str) -> _ViewWork:
+    _discard_enhancement(win)
+    ticket = _ViewWork(kind)
+    win._cbs_view_work = ticket
+    return ticket
+
+
+def _launch_criba_view_work(
+    win: Any, ticket: _ViewWork, worker: Worker,
+    done: Callable[[Any], None], fail: Callable[[str], None],
+    progress: Callable[[Any], None] | None = None,
+) -> None:
+    def current() -> bool:
+        return getattr(win, "_cbs_view_work", None) is ticket
+
+    def finish(callback: Callable[[Any], None], value: Any) -> None:
+        win._cbs_view_work = None
+        callback(value)
+
+    _connect_view_result(
+        win, worker, current,
+        lambda result: finish(done, result),
+        lambda message: finish(fail, message),
+        None if progress is None else (
+            lambda event: progress(event) if not ticket.cancel.is_set() else None
+        ),
+    )
+    try:
+        _start_worker(win, worker, ticket.kind)
+    except Exception as exc:  # noqa: BLE001 — error is surfaced by the normal GUI path
+        worker.signals.fail.emit(str(exc))
 
 
 def _now_ts() -> str:
@@ -109,10 +228,11 @@ def _start_worker(win: Any, worker: Worker, operation: str = "") -> None:
     def _release(*_a: Any) -> None:
         if loading is not None:
             loading.finish(worker)
-        try:
-            win._live_workers.remove(worker)
-        except ValueError:
-            pass
+        if operation != "enhance":
+            try:
+                win._live_workers.remove(worker)
+            except ValueError:
+                pass
 
     worker.signals.done.connect(_release)
     worker.signals.fail.connect(_release)
@@ -203,19 +323,13 @@ def on_nueva_idea(win: Any) -> None:
 
     problem = ask_problem(win)
     win.nav["navNuevaIdea"].setChecked(False)
-    if rechazar_problema_vacio(win, problem):
+    if problem is None or rechazar_problema_vacio(win, problem):
         return
     _apply_new_problem(win, problem)
 
 
 def rechazar_problema_vacio(win: Any, problem: str | None) -> bool:
-    """Avisa en el banner si el problema base esta vacio.
-
-    Devuelve True cuando hay que abortar. Antes, `ask_problem` devolvia None y
-    el llamador hacia un `return` silencioso: el usuario pulsaba "Definir
-    problema", el dialogo se cerraba y no pasaba nada ni se explicaba por que.
-    Reproducido en el .exe empaquetado (2026-11-21).
-    """
+    """Reject blank non-modal input without replacing the active session."""
     if problem is not None and problem.strip():
         return False
     show_error(
@@ -223,7 +337,17 @@ def rechazar_problema_vacio(win: Any, problem: str | None) -> bool:
         "Nueva idea",
         "Escribe el problema base antes de definirlo.",
     )
+    banner = getattr(win, "errorBanner", None)
+    if banner is not None:
+        banner._operation_key = "navNuevaIdea"
     return True
+
+
+def clear_problem_validation(win: Any) -> None:
+    banner = getattr(win, "errorBanner", None)
+    if getattr(banner, "_operation_key", None) == "navNuevaIdea":
+        banner._operation_key = None
+        banner.hide()
 
 
 def on_nueva_idea_no_dialog(win: Any, problem: str) -> None:
@@ -239,6 +363,11 @@ def on_nueva_idea_no_dialog(win: Any, problem: str) -> None:
 
 
 def _clear_journey_outputs(win: Any) -> None:
+    win._dossier_workflow_report = None
+    win._dossier_workflow_suffix = ""
+    result_label = getattr(getattr(win, "right_panel", None), "supra_result_status", None)
+    if result_label is not None:
+        result_label.setText("SUPRA · sin lectura para esta sesión")
     candidates = getattr(win, "candidates", None)
     if candidates is None:
         return
@@ -255,7 +384,13 @@ def _clear_journey_outputs(win: Any) -> None:
 
 
 def _apply_new_problem(win: Any, problem: str) -> None:
+    clear_problem_validation(win)
+    invalidate_criba_view_work(win)
     _cancelar_protocolo_pendiente(win)
+    # The canonical selection is on the Shadow adapter, not merely a row index.
+    context = getattr(win, "_ctx", None)
+    if context is not None:
+        context.selected_candidate_id = None
     win.problem = problem
     win.packet = None
     win.invent_sheet = None
@@ -330,11 +465,49 @@ def _enhance_packet_async(packet: dict[str, Any]) -> None:
         }
 
 
+def _launch_generation_enhancement(win: Any, packet: dict[str, Any]) -> None:
+    # Treat a published packet as UI-owned. The worker only modifies its copy.
+    ticket = _ViewWork("enhance")
+    win._cbs_enhancement = ticket
+    detached = deepcopy(packet)
+
+    def job() -> dict[str, Any]:
+        if not ticket.cancel.is_set():
+            _enhance_packet_async(detached)
+        return detached
+
+    def current() -> bool:
+        return getattr(win, "_cbs_enhancement", None) is ticket
+
+    def publish(enhanced: dict[str, Any]) -> None:
+        win._cbs_enhancement = None
+        if win.packet is packet and not ticket.cancel.is_set():
+            win.packet = enhanced
+            _render_generation_model_status(win, enhanced)
+
+    def failed(message: str) -> None:
+        win._cbs_enhancement = None
+        if win.packet is packet and not ticket.cancel.is_set():
+            packet["semantic_generation"] = {"status": "fallback", "error": message}
+            _render_generation_model_status(win, packet)
+
+    worker = Worker(job)
+    _connect_view_result(win, worker, current, publish, failed)
+    try:
+        _start_worker(win, worker, "enhance")
+    except Exception as exc:  # noqa: BLE001 — optional enhancement must not break generation
+        worker.signals.fail.emit(str(exc))
+
+
 def on_generar(win: Any) -> None:
     win.nav["navGenerar"].setChecked(False)
+    if getattr(win, "_cbs_view_work", None) is not None:
+        return
     if not win.problem:
         show_error(win, "Generar", "Define primero el problema base (Nueva idea).")
         return
+    problem = str(win.problem)
+    ticket = _begin_criba_view_work(win, "generate")
     r = win.refs
     _lock_mutators(win)
     _suggest(win, None)
@@ -342,21 +515,26 @@ def on_generar(win: Any) -> None:
     r["stages"]["stageGenerar"].set_state("active", spinning=True)
     _activity(win, "blue", "Generación iniciada (16 operadores)")
 
-    # El indicador de actividad está ligado al worker, no a un spinner global.
+    def accept(packet: dict[str, Any]) -> None:
+        # A newly generated packet is not the previous interpretation sheet.
+        _cancelar_protocolo_pendiente(win)
+        win.invent_sheet = None
+        win.packet = None
+        context = getattr(win, "_ctx", None)
+        if context is not None:
+            context.selected_candidate_id = None
+        _clear_journey_outputs(win)
+        right_panel = getattr(win, "right_panel", None)
+        if right_panel is not None:
+            right_panel.supra.setEnabled(False)
+        _on_generated(win, packet)
+        _launch_generation_enhancement(win, packet)
 
-    def _generate_and_enhance() -> dict[str, Any]:
-        packet = _generate_criba_packet(win.problem)
-        # Enhancement runs in background; UI shows deterministic ideas now.
-        enhance_worker = Worker(lambda: _enhance_packet_async(packet))
-        _start_worker(win, enhance_worker, "enhance")
-        return packet
-
-    worker = Worker(_generate_and_enhance)
-    worker.signals.done.connect(lambda packet: _on_generated(win, packet))
-    worker.signals.fail.connect(
-        lambda msg: on_operation_error(win, "navGenerar", "stageGenerar", msg)
+    worker = Worker(lambda: _generate_criba_packet(problem))
+    _launch_criba_view_work(
+        win, ticket, worker, accept,
+        lambda msg: on_operation_error(win, "navGenerar", "stageGenerar", msg),
     )
-    _start_worker(win, worker, "generate")
 
 
 def _on_generated(win: Any, packet: dict[str, Any]) -> None:
@@ -378,22 +556,7 @@ def _on_generated(win: Any, packet: dict[str, Any]) -> None:
         f"{len(ideas)} ideas generadas "
         f"({packet['innovation']['real_divergent_count']} divergencia real)",
     )
-    semantic = packet.get("semantic_generation", {})
-    if semantic.get("status") in {"ok", "partial"}:
-        enhanced_count = int(semantic.get("enhanced_count", 0))
-        candidate_count = int(semantic.get("candidate_count", len(ideas)))
-        suffix = " · respuesta parcial" if semantic.get("status") == "partial" else ""
-        _activity(
-            win,
-            "orange" if semantic.get("status") == "partial" else "cyan",
-            f"{enhanced_count}/{candidate_count} ideas prioritarias redactadas por "
-            f"{semantic.get('model', 'modelo local')} "
-            f"({semantic.get('reasoning', 'balanced')}){suffix}",
-        )
-        win.footerSegs["fsModelo"].set_value(str(semantic.get("model") or "Modelo local"))
-    elif semantic.get("status") == "fallback":
-        _activity(win, "orange", f"Modelo no disponible: {semantic.get('error', 'fallback')}")
-        win.footerSegs["fsModelo"].set_value("Determinista · fallback LLM")
+    _render_generation_model_status(win, packet)
     _set_buttons(
         win,
         {
@@ -408,6 +571,29 @@ def _on_generated(win: Any, packet: dict[str, Any]) -> None:
     )
     _suggest(win, "navEvaluar")
 
+
+
+def _render_generation_model_status(win: Any, packet: dict[str, Any]) -> None:
+    semantic = packet.get("semantic_generation", {})
+    if semantic.get("status") in {"ok", "partial"}:
+        enhanced_count = int(semantic.get("enhanced_count", 0))
+        innovation = packet.get("innovation")
+        ideas = innovation.get("ideas") if isinstance(innovation, dict) else None
+        candidate_count = int(semantic.get(
+            "candidate_count", len(ideas) if isinstance(ideas, list) else enhanced_count,
+        ))
+        suffix = " · respuesta parcial" if semantic.get("status") == "partial" else ""
+        _activity(
+            win,
+            "orange" if semantic.get("status") == "partial" else "cyan",
+            f"{enhanced_count}/{candidate_count} ideas prioritarias redactadas por "
+            f"{semantic.get('model', 'modelo local')} "
+            f"({semantic.get('reasoning', 'balanced')}){suffix}",
+        )
+        win.footerSegs["fsModelo"].set_value(str(semantic.get("model") or "Modelo local"))
+    elif semantic.get("status") == "fallback":
+        _activity(win, "orange", f"Modelo no disponible: {semantic.get('error', 'fallback')}")
+        win.footerSegs["fsModelo"].set_value("Determinista · fallback LLM")
 
 # ---------------------------------------------------------------------------
 # S3b — INVENTAR (mismo servicio criba.inventar.invent que la CLI)
@@ -452,6 +638,8 @@ def _invention_controls(win: Any) -> tuple[str, int | None]:
 
 def on_inventar(win: Any) -> None:
     win.nav["navInventar"].setChecked(False)
+    if getattr(win, "_cbs_view_work", None) is not None:
+        return
     from ..invention_service import OFFLINE_INVENTION_MESSAGE, invention_offline
 
     if invention_offline():
@@ -580,6 +768,9 @@ def on_inventar(win: Any) -> None:
                 "la autorización. Revisa la selección y vuelve a confirmar."
             )
             return
+    if getattr(win, "_cbs_view_work", None) is not None:
+        return  # A nested consent dialog may have triggered another operation.
+    ticket = _begin_criba_view_work(win, "interpret")
     _cancelar_protocolo_pendiente(win)
     _lock_mutators(win)
     _suggest(win, None)
@@ -630,9 +821,12 @@ def on_inventar(win: Any) -> None:
             f"{topcards.interpreter_selector.currentText()} · comprobando disponibilidad…"
         )
 
+    history_store = win.store
     holder: dict[str, Worker] = {}
 
     def _task() -> dict[str, Any]:
+        if ticket.cancel.is_set():
+            raise RuntimeError("Interpretación cancelada antes de iniciar.")
         # A consented GUI selection is not permission to dispatch with a
         # different runtime environment after the worker leaves the queue.
         if remote_env_at_queue is not None and (
@@ -659,9 +853,9 @@ def on_inventar(win: Any) -> None:
             model=model,
             mode=mode,
             seed=seed,
-            history_storage=win.store,
+            history_storage=history_store,
             progress=lambda payload: holder["worker"].signals.progress.emit(payload),
-            cancel_requested=lambda: bool(win.interpreter_cancel_requested),
+            cancel_requested=ticket.cancel.is_set,
         )
         from ..evidence_modes import apply_evidence_mode
 
@@ -669,10 +863,11 @@ def on_inventar(win: Any) -> None:
 
     worker = Worker(_task)
     holder["worker"] = worker
-    worker.signals.progress.connect(lambda payload: _on_invent_progress(win, payload))
-    worker.signals.done.connect(lambda sheet: _on_invented(win, sheet))
-    worker.signals.fail.connect(lambda msg: _on_invent_failed(win, msg))
-    _start_worker(win, worker, "interpret")
+    _launch_criba_view_work(
+        win, ticket, worker, lambda sheet: _on_invented(win, sheet),
+        lambda msg: _on_invent_failed(win, msg),
+        lambda payload: _on_invent_progress(win, payload),
+    )
 
 
 def _finish_invent_controls(win: Any) -> None:
@@ -697,6 +892,9 @@ def _on_invent_progress(win: Any, payload: dict[str, Any]) -> None:
 def on_cancel_inventar(win: Any) -> None:
     """Solicita cancelación cooperativa tras la petición HTTP en curso."""
     win.interpreter_cancel_requested = True
+    ticket = getattr(win, "_cbs_view_work", None)
+    if ticket is not None and ticket.kind == "interpret":
+        ticket.cancel.set()
     topcards = getattr(win, "topcards", None)
     if topcards is not None:
         topcards.cancel_interpretation.setEnabled(False)
@@ -852,6 +1050,8 @@ def _on_invented(win: Any, sheet: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 def on_evaluar(win: Any) -> None:
     win.nav["navEvaluar"].setChecked(False)
+    if getattr(win, "_cbs_view_work", None) is not None:
+        return
     if not win.packet:
         show_error(win, "Evaluar", "Genera ideas antes de evaluar.")
         return
@@ -860,13 +1060,18 @@ def on_evaluar(win: Any) -> None:
     _suggest(win, None)
     win.nav["navEvaluar"].set_state("running", "Midiendo convergencia...")
     r["stages"]["stageEvaluar"].set_state("active", spinning=True)
+    ticket = _begin_criba_view_work(win, "evaluate")
     packet = win.packet
+
+    def accept(rows: list[dict[str, Any]]) -> None:
+        if win.packet is packet:
+            _on_evaluated(win, rows)
+
     worker = Worker(lambda: _build_ranking_rows(packet))
-    worker.signals.done.connect(lambda rows: _on_evaluated(win, rows))
-    worker.signals.fail.connect(
-        lambda msg: on_operation_error(win, "navEvaluar", "stageEvaluar", msg)
+    _launch_criba_view_work(
+        win, ticket, worker, accept,
+        lambda msg: on_operation_error(win, "navEvaluar", "stageEvaluar", msg),
     )
-    _start_worker(win, worker, "evaluate")
 
 
 def _build_ranking_rows(packet: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1033,8 +1238,14 @@ def _update_charts(win: Any, rows: list[dict[str, Any]]) -> None:
 # ---------------------------------------------------------------------------
 def on_guardar(win: Any) -> None:
     win.nav["navRed"].setChecked(False)
+    if getattr(win, "_cbs_view_work", None) is not None:
+        return
+    _discard_enhancement(win)
     sheet = getattr(win, "invent_sheet", None)
     if sheet is not None:
+        if not isinstance(sheet, dict) or sheet.get("query") != win.problem:
+            show_error(win, "Guardar", "La ficha no pertenece al problema activo.")
+            return
         candidates = getattr(win, "candidates", None)
         selected_index = getattr(candidates, "interpretation_index", 0)
         try:
@@ -1052,6 +1263,9 @@ def on_guardar(win: Any) -> None:
         return
     if not win.packet:
         show_error(win, "Guardar", "No hay evaluación que guardar.")
+        return
+    if win.packet.get("original_query") != win.problem:
+        show_error(win, "Guardar", "El paquete no pertenece al problema activo.")
         return
     r = win.refs
     try:
@@ -1071,11 +1285,9 @@ def on_guardar(win: Any) -> None:
     r["stages"]["stageGuardar"].set_state("done")
     r["connectors"][3].set_lit(True)
     r["stages"]["stageEvolucionar"].set_state("active")
-    set_chip(r["ideaEstadoChip"], "Guardada en catálogo", "guardada")
-    model: RankingModel = r["rankingModel"]
-    model.mark_saved(0)
-    title = r["ideaTitle"].text()
-    _activity(win, "success", f"Idea guardada en catálogo: {title[:60]}")
+    set_chip(r["ideaEstadoChip"], "Sesión guardada", "guardada")
+    # Storage.save retains the entire packet, not an isolated rank-1 decision.
+    _activity(win, "success", f"Sesión completa guardada: {win.problem[:60]}")
     win.nav["navRed"].setEnabled(False)  # OFF† hasta cambiar selección
     _suggest(win, None)
 
@@ -1083,36 +1295,100 @@ def on_guardar(win: Any) -> None:
 # ---------------------------------------------------------------------------
 # S7 — HISTORIAL
 # ---------------------------------------------------------------------------
+def _check_invention_sheet_view(packet: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Check defensive render prerequisites before discarding the active view."""
+    sheet = packet.get("sheet")
+    index = packet.get("selected_index")
+    if not isinstance(sheet, dict) or not isinstance(query := sheet.get("query"), str):
+        raise ValueError("Ficha o problema incompletos.")
+    totals, entries = sheet.get("totals"), sheet.get("entries")
+    if (
+        not query.strip()
+        or not isinstance(entries, list) or type(index) is not int
+        or not 0 <= index < len(entries)
+        or not isinstance(totals, dict)
+        or not isinstance(sheet.get("seed"), (int, str))
+        or not isinstance(sheet.get("mode"), str)
+        or not isinstance(sheet.get("interpreter") or {}, dict)
+    ):
+        raise ValueError("Metadatos de ficha incompletos.")
+    for key in ("ideas", "pending_interpretation", "unresolved", "partial_prior_art",
+                "survived_search"):
+        if type(totals.get(key)) is not int or totals[key] < 0:
+            raise ValueError("Totales archivados no disponibles.")
+    for entry in entries:
+        if (
+            not isinstance(entry, dict) or not isinstance(entry.get("title"), str)
+            or not isinstance(entry.get("estado_interpretacion"), str)
+            or not isinstance(entry.get("prior_art"), dict)
+            or not isinstance(entry["prior_art"].get("verdict"), str)
+        ):
+            raise ValueError("Hay una candidata cuyo resumen no se puede restaurar.")
+        if entry["estado_interpretacion"] == "PROPUESTA" and not all(
+            isinstance(entry.get(field), str) for field in ("hipotesis", "mecanismo")
+        ):
+            raise ValueError("Hay una propuesta cuyo resumen no se puede restaurar.")
+    return sheet, index
+
+
 def on_historial(win: Any) -> None:
+    if _cancelar_protocolo_pendiente(win):
+        panel = getattr(win, "right_panel", None)
+        button = getattr(panel, "protocolo", None)
+        if button is not None:
+            button.setEnabled(True)  # Existing eligible proposal; no retry is triggered.
     win.nav["navHistorial"].setChecked(True)
     from .dialogs import is_blackforge_history, show_blackforge_history, show_history
 
     try:
         loaded = show_history(win)
+    except (OSError, sqlite3.Error):
+        show_error(win, "Historial", "No se pudo leer el archivo de sesiones.")
+        return
     finally:
         win.nav["navHistorial"].setChecked(False)
     if loaded:
-        packet = loaded["packet"]
+        packet = loaded.get("packet")
+        if not isinstance(packet, dict):
+            show_error(win, "Historial", "No se pudo restaurar este paquete.")
+            return
         if is_blackforge_history(packet):
             show_blackforge_history(win, packet)
             return
-        _cancelar_protocolo_pendiente(win)
         if packet.get("kind") == "invention_sheet":
-            sheet = packet["sheet"]
+            try:
+                sheet, selected_index = _check_invention_sheet_view(packet)
+            except ValueError as exc:
+                show_error(win, "Historial", str(exc))
+                return
             _apply_new_problem(win, sheet["query"])
             _on_invented(win, sheet)
-            win.candidates.show_interpreter_entry(packet.get("selected_index", 0))
+            win.candidates.show_interpreter_entry(selected_index)
             _activity(win, "cyan", "Propuesta recuperada del historial; no se ha regenerado")
             return
+        try:
+            problem = packet["original_query"]
+            if not isinstance(problem, str) or not problem.strip():
+                raise ValueError("El paquete archivado no tiene problema base.")
+            activation = packet.get("activation_id")
+            if (
+                not isinstance(activation, str) or not activation.strip()
+                or not isinstance(packet.get("metrics"), dict)
+                or not isinstance(packet.get("innovation"), dict)
+                or not isinstance(packet["innovation"].get("ideas"), list)
+            ):
+                raise ValueError("El paquete archivado no pertenece al formato admitido.")
+            rows = _build_ranking_rows(packet)
+        except (KeyError, TypeError, ValueError):
+            show_error(win, "Historial", "No se pudo restaurar este paquete.")
+            return
+        _apply_new_problem(win, problem)
         win.packet = packet
-        win.problem = packet.get("original_query", "")
         r = win.refs
-        _session_badge(win, True)
         r["stages"]["stageProblema"].set_state("done")
         r["connectors"][0].set_lit(True)
         r["stages"]["stageGenerar"].set_state("done")
         r["connectors"][1].set_lit(True)
-        rows = _build_ranking_rows(win.packet)
         r["mOperadores"].set_value("16/16")
         r["mIdeas"].set_value(str(len(rows)))
         _activity(win, "cyan", f"Sesión cargada del historial: {win.problem[:50]}")
@@ -1512,8 +1788,8 @@ def on_blackforge(win: Any) -> None:
         show_error(
             win,
             "BLACKFORGE",
-            "Hay una generación en curso: espera a que termine o cancélala "
-            "antes de cambiar de espacio. Estado: deteniendo generación.",
+            "El cambio de espacio está retenido porque hay trabajo en curso. "
+            "Espera a que termine o solicita su cancelación.",
         )
         _activity(win, "orange", "Cambio a BLACKFORGE retenido: trabajo en curso")
         return
@@ -3251,9 +3527,8 @@ def _supra_health() -> dict[str, Any]:
 def _selected_idea(win: Any) -> dict[str, Any] | None:
     """The REAL core idea the user selected, or the top-ranked one.
 
-    Selection is by the stable idea id the ranking table already carries, so the
-    dossier always describes the candidate the interface is showing. Falling back
-    to the first ranked row is deterministic, not a guess.
+    If an explicit selection disappeared, do not export an unrelated candidate.
+    The initial first candidate is only available when there was no selection.
     """
     packet = getattr(win, "packet", None)
     if not packet:
@@ -3262,10 +3537,11 @@ def _selected_idea(win: Any) -> dict[str, Any] | None:
     if not ideas:
         return None
     selected = getattr(win._ctx, "selected_candidate_id", None) if hasattr(win, "_ctx") else None
-    if selected:
+    if selected is not None:
         for idea in ideas:
             if isinstance(idea, dict) and str(idea.get("id")) == str(selected):
                 return idea
+        return None
     first = ideas[0]
     return first if isinstance(first, dict) else None
 
@@ -3321,6 +3597,28 @@ def _execute_supra_vertical(
     from ..dossier_workflow import DossierWorkflow
     with DossierWorkflow(client=client) as workflow:
         return workflow.submit(dossier, project_id).report(_supra_lookup_read)
+
+
+def _execute_reserved_supra_vertical(
+    intent: Any, dossier: dict[str, Any], first_send: bool,
+) -> dict[str, Any]:
+    """The persisted intent admits one first send; every repeat is GET-only."""
+    from ..dossier_batch import _endpoint_identity
+    from ..dossier_workflow import DossierWorkflow
+    from ..supra_vertical_intent import verify_vertical_readback
+
+    with DossierWorkflow() as workflow:
+        client = workflow.http()
+        if _endpoint_identity(client.config.endpoint) != intent.endpoint:
+            raise ValueError("El origen SUPRA cambió: no se consulta ni se reenvía.")
+        if first_send:
+            report = _execute_supra_vertical(dossier, intent.project_id, client=client)
+        else:
+            report = workflow.recover(intent.project_id).report(_supra_lookup_read)
+        if report.get("project_id") != intent.project_id:
+            raise ValueError("La lectura no corresponde al proyecto reservado.")
+        verify_vertical_readback(intent, report.get("dossier"))
+        return report
 
 
 def _provenance_text(read: dict[str, Any]) -> str:
@@ -3515,57 +3813,55 @@ def on_supra_vertical(win: Any) -> None:
     CRIBA core (real) -> dossier (real) -> SupraClient (real) -> SUPRA API
     (real) -> persistence -> GET -> this window. No mock anywhere on the path.
     """
-    import uuid
+    from ..integrations.supra_client import SupraClientConfig
+    from ..supra_vertical_intent import reserve_or_load_vertical_intent
 
-    # A second click in the SAME context must not create another project.
-    # A changed session/candidate may start a new request; the old completion
-    # is then quarantined by its token and cannot overwrite the new session.
     if getattr(win, "_supra_vertical_running", False):
-        prior = getattr(win, "_supra_vertical_context", None)
-        if not isinstance(prior, dict):
-            return  # Unidentified in-flight call: never auto-duplicate.
-        if _supra_vertical_context_current(win, prior):
-            return
-        win._supra_vertical_running = False
-        win._supra_vertical_token = None
+        return  # Do not overlap another standalone attempt in this window.
     if not getattr(win, "problem", ""):
         show_error(win, "SUPRA", "Define primero el problema base (Nueva idea).")
         return
+    sheet = getattr(win, "invent_sheet", None)
+    packet = getattr(win, "packet", None)
     try:
-        from ..supra_dossier import guardar_dossier
-
         dossier = _prepare_dossier_for_selected_idea(win)
-        # Persist before any remote effect: failure/reopen must not claim that
-        # an in-memory-only dossier was preserved locally.
-        guardar_dossier(dossier)
-    except Exception as exc:  # noqa: BLE001 — el motivo real se muestra
-        show_error(win, "SUPRA", f"No se pudo preparar o preservar el dossier: {exc}")
+        if isinstance(sheet, dict):
+            kind, run_id = "interpretation", sheet.get("run_id")
+        else:
+            kind = "core"
+            run_id = packet.get("activation_id") if isinstance(packet, dict) else None
+        if not isinstance(run_id, str):
+            raise ValueError("La sesión no tiene un identificador de ejecución exacto.")
+        intent, dossier, first_send = reserve_or_load_vertical_intent(
+            source_kind=kind, run_id=run_id, dossier=dossier,
+            endpoint=SupraClientConfig.from_env().endpoint,
+        )
+    except Exception as exc:  # noqa: BLE001 — motivo real sin despacho ambiguo
+        show_error(win, "SUPRA", f"No se pudo preparar o preservar el intento: {exc}")
         return
 
-    # The active vertical dispatch supersedes an asynchronous old restoration.
+    # Freeze the visible snapshot used for this intent. An unfinished optional
+    # rewrite must not replace its packet while the original receipt is pending.
+    _discard_enhancement(win)
     win._supra_restore_token = None
-    # SUPRA persists projects across runs, so the id must be unique per slice.
-    project_id = "astram2" + uuid.uuid4().hex[:10]
+    project_id = intent.project_id
     candidates = getattr(win, "candidates", None)
     if candidates is not None:
         candidates.dossier_output.setPlainText(json.dumps(dossier, ensure_ascii=False, indent=2))
         candidates.supra_output.clear()
         candidates.output_tabs.setCurrentWidget(candidates.dossier_output)
     r = win.refs
+    operation = "enviando planificación" if first_send else "consultando el intento sin reenviar"
     r["ideaSummary"].setText(
-        f"Dossier {dossier['dossier_id']} preparado · enviando a SUPRA real ({project_id})…"
+        f"Dossier {dossier['dossier_id']} preservado · {operation} ({project_id})…"
     )
     set_chip(r["ideaEstadoChip"], "SUPRA pendiente", "exploracion")
     _activity(
         win,
         "cyan",
-        f"Slice vertical: dossier {dossier['dossier_id']} -> proyecto SUPRA {project_id}",
+        f"SUPRA {operation}: dossier {dossier['dossier_id']} / proyecto {project_id}",
     )
-    win.nav["navSupra"].set_state("running", "Enviando a SUPRA…")
-
-    from copy import deepcopy
-
-    sheet = getattr(win, "invent_sheet", None)
+    win.nav["navSupra"].set_state("running", operation)
     selected = (
         sheet["entries"][win.candidates.interpretation_index]
         if isinstance(sheet, dict) else _selected_idea(win)
@@ -3584,49 +3880,62 @@ def on_supra_vertical(win: Any) -> None:
     }
     win._supra_vertical_token = context["token"]
     win._supra_vertical_context = context
-    worker = Worker(lambda: _execute_supra_vertical(dossier, project_id))
-    worker.signals.done.connect(
-        lambda report: _on_supra_vertical_done(win, report, context=context)
-    )
-    worker.signals.fail.connect(
-        lambda message: _on_supra_vertical_failed(win, message, context=context)
+    worker = Worker(lambda: _execute_reserved_supra_vertical(intent, dossier, first_send))
+    _connect_view_result(
+        win, worker, lambda: True,
+        lambda report: _on_supra_vertical_done(win, report, context=context),
+        lambda message: _on_supra_vertical_failed(win, message, context=context),
     )
     win._supra_vertical_running = True
-    _start_worker(win, worker)
+    try:
+        _start_worker(win, worker)
+    except Exception as exc:  # noqa: BLE001 — durable intent remains GET-only
+        worker.signals.fail.emit(str(exc))
+
+
+def _set_supra_health_text(win: Any, value: str) -> None:
+    label = getattr(getattr(win, "right_panel", None), "supra_health_status", None)
+    if label is not None:
+        label.setText(value)
 
 
 def _on_supra_health(win: Any, report: dict[str, Any]) -> None:
-    health = report["health"]
-    win.content_label.setText("SUPRA Taskmaster")
-    win.content_sub.setText(
-        f"{health.get('status', 'unknown')} · {health.get('service', 'SUPRA')} "
-        f"{health.get('version', '')} · {report['endpoint']}"
-    )
+    health = report.get("health")
+    if (not isinstance(health, dict) or health.get("status") != "healthy"
+            or health.get("service") != "supra-agentic-taskmaster"):
+        _on_supra_health_failed(win, "La respuesta no acredita un servicio SUPRA saludable.")
+        return
+    _set_supra_health_text(win, "SUPRA · servicio saludable (salud, no verificación de archivo)")
     win.nav["navSupra"].setChecked(False)
-    _activity(win, "cyan", f"SUPRA health OK · {report['endpoint']}")
+    _activity(win, "cyan", "SUPRA: salud del servicio confirmada.")
     _suggest(win, None)
 
 
 def _on_supra_health_failed(win: Any, message: str) -> None:
     win.nav["navSupra"].setChecked(False)
-    win.content_label.setText("SUPRA Taskmaster")
-    win.content_sub.setText("No disponible / autenticación requerida")
-    _activity(win, "amber", "SUPRA health no confirmado.")
+    _set_supra_health_text(win, "SUPRA · salud no confirmada")
+    _activity(win, "amber", "SUPRA: salud del servicio no confirmada.")
     show_error(win, "SUPRA", message)
     _suggest(win, None)
 
 
 def on_supra(win: Any) -> None:
-    """Panel SUPRA backed by the same canonical client used for execution."""
-    win._supra_restore_token = None
-    win._supra_batch_recovery_token = None
+    """Check health in a dedicated view; do not overwrite any dossier/candidate."""
+    win._supra_restore_token = None  # An older automatic restore cannot take over.
+    token = object()
+    win._supra_health_token = token
     win.nav["navSupra"].setChecked(True)
-    win.content_label.setText("SUPRA Taskmaster")
-    win.content_sub.setText("Comprobando servicio real…")
+    _set_supra_health_text(win, "SUPRA · comprobando salud del servicio…")
     worker = Worker(_supra_health)
-    worker.signals.done.connect(lambda report: _on_supra_health(win, report))
-    worker.signals.fail.connect(lambda message: _on_supra_health_failed(win, message))
-    _start_worker(win, worker)
+    _connect_view_result(
+        win, worker, lambda: getattr(win, "_supra_health_token", None) is token,
+        lambda report: _on_supra_health(win, report),
+        lambda message: _on_supra_health_failed(win, message),
+    )
+    try:
+        _start_worker(win, worker)
+    except Exception as exc:  # noqa: BLE001 — report failure on the same UI path
+        worker.signals.fail.emit(str(exc))
 
 
 def on_tecnicas(win: Any) -> None:

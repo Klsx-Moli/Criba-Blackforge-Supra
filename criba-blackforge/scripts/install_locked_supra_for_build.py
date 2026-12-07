@@ -9,13 +9,13 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-OPTIONAL = frozenset({"httptools", "watchfiles", "websockets"})
+SUPRA_ADDITIONS = frozenset({"httptools", "python-multipart", "watchfiles", "websockets"})
 
 
 def locked_additions(lock: Path) -> dict[str, tuple[str, str]]:
     packages = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
     result = {}
-    for name in sorted(OPTIONAL):
+    for name in sorted(SUPRA_ADDITIONS):
         matches = [package for package in packages if package["name"] == name]
         if len(matches) != 1:
             raise ValueError(f"{name}: expected exactly one SUPRA lock entry")

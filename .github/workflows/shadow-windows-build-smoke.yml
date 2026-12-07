@@ -4,6 +4,7 @@ on:
   push:
     branches: [integration/cbs-autonomous]
     paths-ignore: ['.caes/**']
+  workflow_dispatch:
   pull_request:
     branches:
       - main
@@ -19,6 +20,15 @@ on:
       - "criba-blackforge/src/criba/cli.py"
       - "criba-blackforge/src/criba/ui/actions.py"
       - "criba-blackforge/scripts/verify_shadow*.py"
+      - "ABRIR_CRIBA.cmd"
+      - "criba-blackforge/pyproject.toml"
+      - "criba-blackforge/uv.lock"
+      - "criba-blackforge/scripts/install_locked_supra_for_build.py"
+      - "criba-blackforge/src/criba/ui/**"
+      - "criba-blackforge/src/criba/supra_vertical_intent.py"
+      - "supra/pyproject.toml"
+      - "supra/uv.lock"
+      - "supra/src/**"
 
 permissions:
   contents: read

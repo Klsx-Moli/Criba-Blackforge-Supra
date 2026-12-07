@@ -8,13 +8,14 @@ pretends a screenshot is a human visual review, or activates BLACKFORGE.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
 import tempfile
 import time
 import traceback
-import urllib.request
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -160,15 +161,12 @@ def _read_project(endpoint: str, project_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise RuntimeError("Invalid local SUPRA readback target") from exc
 
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-    url = endpoint.rstrip("/") + "/api/v1/projects/" + project_id + "?artifact_only=true"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    path = "/api/v1/projects/" + project_id + "?artifact_only=true"
+    connection = http.client.HTTPConnection(parsed.hostname, port, timeout=8)
     try:
-        with opener.open(url, timeout=8) as response:
-            if response.status != 200 or response.geturl() != url:
+        connection.request("GET", path, headers={"Accept": "application/json"})
+        with connection.getresponse() as response:
+            if response.status != 200:
                 raise RuntimeError(f"SUPRA read returned {response.status}")
             # This probe uses a small synthetic dossier, not an unlimited stream.
             limit = 16 * 1024 * 1024
@@ -176,10 +174,10 @@ def _read_project(endpoint: str, project_id: str) -> dict[str, Any]:
             if len(raw) > limit:
                 raise RuntimeError("SUPRA readback exceeds the probe response limit")
             payload = json.loads(raw)
-    except urllib.error.URLError as exc:
-        if isinstance(exc, urllib.error.HTTPError):
-            exc.close()
+    except (OSError, http.client.HTTPException) as exc:
         raise RuntimeError("SUPRA readback transport failed") from exc
+    finally:
+        connection.close()
     if not isinstance(payload, dict) or not isinstance(payload.get("posture"), dict):
         raise RuntimeError("SUPRA GET did not return project posture")
     if (

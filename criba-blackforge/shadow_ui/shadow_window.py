@@ -520,18 +520,14 @@ def _footer_block(kind: str, title: str, sub: str = "",
 # Sidebar — 8 accesos + logo + paisaje + tarjeta BLACKFORGE
 # ---------------------------------------------------------------------------
 
-class _ClickableCard(QFrame):
-    """Tarjeta clicable real (override C++ virtual, no lambda de instancia:
-    PySide6 no despacha eventos a atributos Python del objeto)."""
+class _ClickableCard(QPushButton):
+    """Native button semantics for the decorative BLACKFORGE card."""
 
     def __init__(self, on_click, parent=None) -> None:
         super().__init__(parent)
-        self._on_click = on_click
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 — API Qt
-        if event.button() == Qt.MouseButton.LeftButton and self._on_click:
-            self._on_click()
-        super().mousePressEvent(event)
+        self.setAccessibleName("BLACKFORGE")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clicked.connect(on_click)
 
 
 class SidebarWidget(QWidget):
@@ -616,8 +612,11 @@ class SidebarWidget(QWidget):
         # Tarjeta BLACKFORGE
         # Target 25: tarjeta BLACKFORGE clicable → bridge real (on_blackforge)
         bf = _ClickableCard(lambda: actions.on_blackforge(self.win))
-        bf.setStyleSheet("background: rgba(13, 21, 32, 236);"
-                         f" border: 1px solid {BORDER}; border-radius: 8px; margin: 10px;")
+        bf.setStyleSheet(
+            "QPushButton { background: rgba(13, 21, 32, 236);"
+            f" border: 1px solid {BORDER}; border-radius: 8px; margin: 10px; }}"
+            f" QPushButton:focus {{ border: 2px solid {ACCENT}; }}"
+        )
         bf_lay = QHBoxLayout(bf)
         bf_lay.setContentsMargins(10, 8, 10, 8)
         bf_lay.setSpacing(4)
@@ -639,6 +638,8 @@ class SidebarWidget(QWidget):
         bf_arrow.setFixedWidth(12)
         bf_arrow.setStyleSheet(f"color: {ACCENT}; background: transparent;")
         bf_lay.addWidget(bf_arrow)
+        for label in bf.findChildren(QLabel):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         bf.setCursor(Qt.CursorShape.PointingHandCursor)
         self.bf_card = bf
         bottom_lay.addWidget(bf, 0, 0, Qt.AlignmentFlag.AlignBottom
@@ -734,8 +735,14 @@ class HeaderWidget(QWidget):
     def _apply_problem_draft(self) -> None:
         """§16: Enter aplica el borrador por la vía canónica de CRIBA."""
         text = self.problem_input.text().strip()
-        if text:
-            actions.on_nueva_idea_no_dialog(self.win, text)
+        active = str(getattr(self.win, "problem", "") or "")
+        if text and text == active:
+            actions.clear_problem_validation(self.win)
+            return  # Enter on an unchanged header must not erase the working session.
+        actions.on_nueva_idea_no_dialog(self.win, text)
+        if not text and active:
+            self.problem_input.setText(active)
+            self.problem_input.setFocus()
 
     def _sync_draft_state(self) -> None:
         """§16: mientras el borrador no se aplique, se dice claramente."""
@@ -1575,6 +1582,10 @@ class RightPanelWidget(QWidget):
             f"font-size: 11px; color: {ACCENT}; background: transparent;"
         )
         l1.addWidget(self.supra_result_status)
+        self.supra_health_status = QLabel()
+        self.supra_health_status.setWordWrap(True)
+        bind_text(self.supra_health_status, "shadow.supra_health_unknown")
+        l1.addWidget(self.supra_health_status)
         lay.addWidget(f1)
 
         # Actividad reciente
@@ -1919,6 +1930,12 @@ class ShadowWindow(QMainWindow):
         if ctx is None:
             raise AttributeError(name)
         return getattr(ctx, name)
+
+    def closeEvent(self, event: Any) -> None:
+        super().closeEvent(event)
+        if event.isAccepted() and self.__dict__.get("_ctx") is not None:
+            actions.invalidate_criba_view_work(self)
+            self._supra_health_token = None
 
     def _nav(self, key: str) -> None:
         callback_map = {

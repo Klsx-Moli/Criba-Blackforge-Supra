@@ -28,7 +28,7 @@ import pytest
 CRIBA_ROOT = Path(__file__).resolve().parents[2]
 if str(CRIBA_ROOT) not in sys.path:
     sys.path.insert(0, str(CRIBA_ROOT))
-VENV_PYTHON = CRIBA_ROOT / ".venv" / "Scripts" / "python.exe"
+TEST_PYTHON = Path(os.environ.get("CRIBA_M4_TEST_PYTHON", sys.executable))
 
 import criba_shadow_main as launcher  # noqa: E402
 
@@ -40,141 +40,81 @@ def isolated_home(tmp_path: Path) -> Path:
     return home
 
 
-def _run_code(code: str, *, home: Path | None = None, timeout: float = 90) -> subprocess.CompletedProcess:
-    """Ejecuta codigo en el venv con CRIBASHADOW_HOME aislado."""
-    env = dict(os.environ)
-    if home is not None:
-        env["CRIBASHADOW_HOME"] = str(home)
-    env.pop("SUPRA_ENDPOINT", None)
+def _run_code(code: str, *, home: Path, timeout: float = 50) -> subprocess.CompletedProcess:
+    """Every real server uses a fresh process, storage and no-model config."""
+    env = {key: os.environ[key] for key in (
+        "PATH", "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+        "TMP", "TEMP", "LANG", "LC_ALL",
+    ) if key in os.environ}
+    env.update(
+        CRIBASHADOW_HOME=str(home), HOME=str(home), USERPROFILE=str(home),
+        LOCALAPPDATA=str(home / "local"), APPDATA=str(home / "roaming"),
+        CRIBA_MODEL_CONFIG=str(home / "no-model.json"), SUPRA_USE_MODEL="false",
+        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
+    )
     return subprocess.run(
-        [str(VENV_PYTHON), "-c", code],
-        capture_output=True, text=True, timeout=timeout, env=env, cwd=str(CRIBA_ROOT),
+        [str(TEST_PYTHON), "-c", code], capture_output=True, text=True, timeout=timeout,
+        env=env, cwd=str(CRIBA_ROOT),
     )
 
 
-# ---------------------------------------------------------------------------
-# A. Config válida -> backend + Shadow arrancan
-# ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
-def test_A_valid_config_backend_starts_and_health_passes(isolated_home):
-    """El backend SUPRA real arranca, responde /health, y se detiene limpio.
+@pytest.mark.parametrize("scenario", ["A", "B", "C", "D"])
+def test_real_launcher_server_lifecycle_without_hardcoded_venv(isolated_home, scenario):
+    result = _run_code(
+        f"scenario = {scenario!r}\n" + """
+import socket
+import criba_shadow_main as m
 
-    Usa SupraServer REAL (in-process uvicorn) con un puerto libre; health_ok
-    valida loopback + service name + storage — no mocks. El thread de uvicorn
-    debe estar muerto tras stop() (cero orphans).
-    """
-    launcher.wire_import_paths()
-    root = launcher.data_root()
-    port = launcher.free_port()
-    endpoint = f"http://127.0.0.1:{port}"
-    server = launcher.SupraServer(
-        endpoint, root / "supra_state", Path(str(isolated_home / "supra.log"))
-    )
-    ok, info = server.start(wait_s=30.0)
+m.wire_import_paths()
+root = m.data_root()
+owned, reason = m.acquire_single_instance(root)
+assert owned, reason
+holder = None
+try:
+    if scenario == 'B':
+        # Explicit preference is not a managed pin; it may choose a new origin.
+        holder = socket.socket()
+        holder.bind(('127.0.0.1', 0))
+        holder.listen(1)
+        requested = f'http://127.0.0.1:{holder.getsockname()[1]}'
+        owner = m.SupraServer(requested, root/'supra_state', root/'server.log')
+    else:
+        requested = None
+        owner = m.SupraServer(None, root/'supra_state', root/'server.log', managed_profile=root)
     try:
-        assert ok, f"SUPRA no arranco: {info}"
-        assert launcher.health_ok(info), "health real fallo"
+        ok, endpoint = owner.start(wait_s=12.0)
+        assert ok, endpoint
+        assert m.health_ok(endpoint), endpoint
+        if scenario == 'B':
+            assert endpoint != requested, 'el puerto ajeno fue adoptado'
+        if scenario == 'C':
+            other_store = root/'must-not-write'
+            borrower = m.SupraServer(endpoint, other_store, root/'other.log')
+            reused, used = borrower.start(wait_s=8.0)
+            assert reused and used == endpoint and borrower._thread is None
+            assert not other_store.exists()
+            assert borrower.stop() and m.health_ok(endpoint)
+        assert owner._thread is not None and owner._thread.is_alive()
     finally:
-        server.stop()
-    assert server._thread is not None
-    assert not server._thread.is_alive(), "huerfago del backend tras stop()"
-
-
-# ---------------------------------------------------------------------------
-# B. Puerto ocupado -> error claro y accionable; no crash silencioso
-# ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
-def test_B_occupied_port_chooses_free_port_without_crash(isolated_home):
-    """Si el puerto pedido esta ocupado, el launcher elige uno libre y no se cae.
-    El endpoint devuelto NO debe ser el ocupado, y /health pasa sobre el alterno.
-    """
-    holder = socket.socket()
-    holder.bind(("127.0.0.1", 0))
-    holder.listen(1)
-    busy = holder.getsockname()[1]
-    try:
-        launcher.wire_import_paths()
-        root = launcher.data_root()
-        endpoint = f"http://127.0.0.1:{busy}"
-        server = launcher.SupraServer(
-            endpoint, root / "supra_state", Path(str(isolated_home / "supra.log"))
-        )
-        ok, info = server.start(wait_s=30.0)
-        try:
-            assert ok, f"no debe fallar por puerto ocupado: {info}"
-            assert f":{busy}" not in info, "no debe reclamar el puerto ocupado como propio"
-            assert launcher.health_ok(info), "health sobre el puerto alternativo"
-        finally:
-            if ok:
-                server.stop()
-    finally:
+        assert owner.stop(), 'el servidor no se detuvo'
+    assert not owner._thread.is_alive() and not m.health_ok(endpoint, timeout=0.25)
+    if scenario == 'D':
+        assert not (root/'supra.pid').exists()
+finally:
+    if holder is not None:
         holder.close()
-
-
-# ---------------------------------------------------------------------------
-# C. Backend ya corriendo -> no duplicar proceso
-# ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
-def test_C_running_backend_reused_no_duplication(isolated_home):
-    """Si SUPRA ya responde /health, SupraServer lo reusa sin levantar segundo."""
-    launcher.wire_import_paths()
-    root = launcher.data_root()
-    first = launcher.SupraServer(
-        "http://127.0.0.1:8765", root / "supra_state_a",
-        Path(str(isolated_home / "supra_A.log")),
+    m.release_single_instance(root)
+print('LIFECYCLE_OK', scenario)
+""",
+        home=isolated_home,
     )
-    ok_a, info_a = first.start(wait_s=30.0)
-    assert ok_a, f"primera instancia no arranco: {info_a}"
-    try:
-        assert launcher.health_ok(info_a)
-        reused = launcher.SupraServer(
-            info_a, root / "supra_state_b", Path(str(isolated_home / "supra_B.log"))
-        )
-        ok_b, info_b = reused.start(wait_s=10.0)
-        assert ok_b, f"reuso de backend fallo: {info_b}"
-        assert info_b == info_a, "debe reusar el endpoint sin levantar otro proceso"
-        assert launcher.health_ok(info_b)
-    finally:
-        first.stop()
-
-
-# ---------------------------------------------------------------------------
-# D. Ctrl+C/cierre -> shutdown limpio; cero procesos huérfanos
-# ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
-def test_D_clean_shutdown_liberates_resources(isolated_home):
-    """Shutdown limpio del backend SUPRA real: tras stop(), el thread de
-    uvicorn esta muerto y no queda proceso/lock/activo.
-
-    Se valida sobre SupraServer REAL en proceso: arranca, verifica /health,
-    detiene, y comprueba que el thread no queda vivo (cero orphans). El .cmd
-    delega shutdown en el finally de criba_shadow_main, asi que no hay pid ni
-    proceso separado que limpiar.
-    """
-    launcher.wire_import_paths()
-    root = launcher.data_root()
-    port = launcher.free_port()
-    endpoint = f"http://127.0.0.1:{port}"
-    server = launcher.SupraServer(
-        endpoint, root / "supra_state", Path(str(isolated_home / "supra.log"))
-    )
-    ok, info = server.start(wait_s=30.0)
-    try:
-        assert ok, f"SUPRA no arranco: {info}"
-        assert launcher.health_ok(info), "health real fallo"
-    finally:
-        server.stop()
-    # Post-condicion: thread muerto (cero orphans), lock liberado.
-    assert server._thread is not None
-    assert not server._thread.is_alive(), "huerfago del backend tras stop()"
-    # El .cmd no deja supra.pid: verificar que el launcher no escribe pid.
-    assert launcher.LOCK_NAME is not None, "lock single-instance definido"
+    assert result.returncode == 0, result.stderr[-2500:]
+    assert f"LIFECYCLE_OK {scenario}" in result.stdout
 
 
 # ---------------------------------------------------------------------------
 # E. Env requerida ausente -> fallo temprano con mensaje accionable
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
 def test_E_missing_env_fails_early_with_actionable_message(monkeypatch):
     """`criba gui` valida que el launcher existe; si falta, exit code 2 + mensaje
     accionable (no BLACKFORGE en el path).
@@ -204,7 +144,6 @@ def test_E_missing_env_fails_early_with_actionable_message(monkeypatch):
 # ---------------------------------------------------------------------------
 # F. BLACKFORGE ausente/sin key -> CRIBA+SUPRA siguen operativos
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
 def test_F_blackforge_blocked_backend_still_works(isolated_home):
     """Con BLACKFORGE forzando fallo al importar, SUPRA arranca y /health pasa."""
     root = launcher.data_root()
@@ -247,7 +186,6 @@ def test_F_blackforge_blocked_backend_still_works(isolated_home):
 # ---------------------------------------------------------------------------
 # G. Backend no responde -> error visible, no éxito falso
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
 def test_G_unresponsive_backend_reports_real_reason(isolated_home):
     """Si el backend no responde, _why_not() retorna la causa real (no genérica)."""
     launcher.wire_import_paths()
@@ -269,14 +207,17 @@ def test_G_unresponsive_backend_reports_real_reason(isolated_home):
 # ---------------------------------------------------------------------------
 # H. Restart/relanzamiento -> estado durable recuperado; sin duplicación
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="venv criba ausente")
 def test_H_restart_reclaims_dead_process_lock(isolated_home):
     """Un lock de proceso muerto se libera; el siguiente launcher adquiere limpio."""
     launcher.wire_import_paths()
-    root = launcher.data_root()
-    ok1, msg1 = launcher.acquire_single_instance(root)
-    assert ok1, msg1
-    launcher.release_single_instance(root)
+    # The first OS owner exits without calling the release helper.
+    previous = _run_code(
+        "import criba_shadow_main as m; ok, msg=m.acquire_single_instance(m.data_root()); "
+        "assert ok, msg; print('STALE_METADATA_LEFT')",
+        home=isolated_home,
+    )
+    assert previous.returncode == 0 and "STALE_METADATA_LEFT" in previous.stdout
+    assert (isolated_home / launcher.LOCK_NAME).is_file()
     code = (
         "import sys, os\n"
         "sys.path.insert(0, " + repr(str(CRIBA_ROOT)) + ")\n"

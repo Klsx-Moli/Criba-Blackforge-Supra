@@ -40,6 +40,9 @@ a = Analysis(
         # .exe reventaba con FileNotFoundError: theme_criba.json.
         (str(ROOT / "data"), "data"),
         (str(ROOT / "schemas"), "schemas"),
+        # SUPRA serves the actual frontend relative to supra_agentic.__file__.
+        # Collecting Python submodules does not include these static assets.
+        (str(SUPRA_SRC / "supra_agentic" / "web"), "supra_agentic/web"),
     ] + copy_metadata("criba"),
     hiddenimports=[
         "criba.dossier_workflow",

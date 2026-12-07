@@ -53,7 +53,11 @@ def test_shadow_distinguishes_child_failure_and_clean_retry(tmp_path, monkeypatc
         assert child is not None
         child.finished.connect(lambda number, status: observed.append((number, status)))
         try:
-            until(lambda: not win.isVisible())
+            until(lambda: child.state() == QProcess.ProcessState.Running)
+            assert win.isVisible(), "Started is not proof of child-window readiness"
+            button.click()
+            assert win._ctx._bf_process is child
+            assert win.isVisible(), "A repeated click must not hide Shadow"
         finally:
             marker.touch()
         until(lambda: win.isVisible() and win._ctx._bf_process is None)
@@ -80,3 +84,24 @@ def test_shadow_distinguishes_child_failure_and_clean_retry(tmp_path, monkeypatc
             process.waitForFinished(2500)
         win.close()
         app.processEvents()
+
+
+def test_blackforge_card_is_a_keyboard_button_not_a_mouse_only_frame(qtbot, tmp_path, monkeypatch):
+    from criba.ui import actions
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QPushButton
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "shadow_ui"))
+    from shadow_window import ShadowWindow
+
+    contacted = []
+    monkeypatch.setattr(actions, "on_blackforge", lambda window: contacted.append(window))
+    win = ShadowWindow(database=str(tmp_path / "keyboard.sqlite3"))
+    qtbot.addWidget(win)
+    win.show()
+    card = win.sidebar.bf_card
+    assert isinstance(card, QPushButton)
+    assert card.accessibleName() == "BLACKFORGE"
+    card.setFocus()
+    qtbot.keyClick(card, Qt.Key.Key_Space)
+    assert contacted == [win]

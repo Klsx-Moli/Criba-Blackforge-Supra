@@ -438,7 +438,9 @@ class ShadowActionContext:
             return
         if (self._bf_process is not None
                 and self._bf_process.state() != QProcess.ProcessState.NotRunning):
-            self.win.hide()
+            from criba.ui.actions import _activity
+
+            _activity(self.win, "amber", "BLACKFORGE: ya hay un proceso en curso.")
             return
 
         from criba.ui.app_bridge import (
@@ -468,22 +470,38 @@ class ShadowActionContext:
             process.setProcessEnvironment(env)
         else:
             process.setWorkingDirectory(str(Path(launch.program).parent))
-        process.started.connect(self.win.hide)
-        process.finished.connect(self._on_bf_finished)
-        process.errorOccurred.connect(self._on_bf_error)
+        # QProcess.started does not mean that the child window is ready.
+        # Keep the originating workspace visible and do not lose its focus
+        # and session on a failed or slow launch.
+        process.finished.connect(
+            lambda code, status: self._on_bf_finished(code, status, process=process)
+        )
+        process.errorOccurred.connect(
+            lambda error: self._on_bf_error(error, process=process)
+        )
         self._bf_process = process
         process.start()
 
-    def _on_bf_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+    def _on_bf_finished(
+        self, exit_code: int, exit_status: QProcess.ExitStatus, *,
+        process: QProcess | None = None,
+    ) -> None:
         from criba.ui.actions import show_error
 
+        if process is not None and process is not self._bf_process:
+            process.deleteLater()
+            return
         process = self._bf_process
         self._bf_process = None
         if process is not None:
             process.deleteLater()
-        self.win.show()
+        # The user may have deliberately closed Shadow after opening the child.
+        if not self.win.isVisible():
+            return
         self.win.raise_()
         self.win.activateWindow()
+        launcher = self.win.sidebar.buttons["navBlackforge"]
+        launcher.setFocus(Qt.FocusReason.OtherFocusReason)
         banner = self.win.errorBanner
         if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
             message = (
@@ -497,13 +515,19 @@ class ShadowActionContext:
             banner._operation_key = None
             banner.hide()
 
-    def _on_bf_error(self, error: Any) -> None:
-        if error == QProcess.ProcessError.FailedToStart:
-            process = self._bf_process
-            detail = process.errorString() if process is not None else str(error)
-            self._bf_process = None
-            QMessageBox.warning(
-                self.win, "CRIBA · BLACKFORGE",
-                f"No se pudo iniciar BLACKFORGE:\n{detail}",
-            )
-            self.win.show()
+    def _on_bf_error(self, error: Any, *, process: QProcess | None = None) -> None:
+        if error != QProcess.ProcessError.FailedToStart:
+            return  # Crashes are reported via the matching finished signal.
+        if process is not None and process is not self._bf_process:
+            process.deleteLater()
+            return
+        current = self._bf_process
+        detail = current.errorString() if current is not None else str(error)
+        self._bf_process = None
+        if current is not None:
+            current.deleteLater()
+        if self.win.isVisible():
+            from criba.ui.actions import show_error
+
+            show_error(self.win, "BLACKFORGE", f"No se pudo iniciar el panel: {detail}")
+            self.win.errorBanner._operation_key = "navBlackforge"

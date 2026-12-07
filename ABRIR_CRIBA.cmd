@@ -17,7 +17,7 @@ REM   - sleep ciego (timeout)
 REM   - escribir/leer supra.pid
 REM   - duplicar health checks
 REM   - requerir llave f�sica BLACKFORGE
-setlocal enabledelayedexpansion
+setlocal EnableExtensions DisableDelayedExpansion
 
 REM === Validar ra�z: este .cmd vive en la ra�z del monorepo ===
 set "_CMD_DIR=%~dp0"
@@ -32,30 +32,24 @@ if not exist "%_CRIBA_DIR%\pyproject.toml" (
 )
 
 REM === Validar entorno Python: venv del repo, o uv run como fallback ===
-set "_PYTHON="
 set "_VENV_PY=%_CRIBA_DIR%\.venv\Scripts\python.exe"
-if exist "%_VENV_PY%" (
-    set "_PYTHON=%_VENV_PY%"
-    echo [INFO] Usando venv del repo: %_VENV_PY%
-) else (
-    REM Fallback: uv run (CI-style) o python en PATH
-    where uv >nul 2>&1
-    if not errorlevel 1 (
-        echo [INFO] venv no encontrado, usando uv run
-        pushd "%_CRIBA_DIR%"
-        uv run python -m criba gui
-        set "_EXIT_CODE=%ERRORLEVEL%"
-        popd
-        exit /b %_EXIT_CODE%
-    )
-    where python >nul 2>&1
-    if errorlevel 1 (
-        echo [ERROR] Python no encontrado. Instala Python 3.11+ o ejecuta desde el venv.
-        exit /b 1
-    )
-    set "_PYTHON=python"
-    echo [INFO] Usando python en PATH (instala el paquete con 'pip install -e .')
+if exist "%_VENV_PY%" goto :run_venv
+
+where uv >nul 2>&1
+if not errorlevel 1 goto :run_uv
+
+where python >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Python no encontrado. Instala Python 3.11+ o ejecuta desde el venv.
+    exit /b 1
 )
+set "_PYTHON=python"
+echo [INFO] Usando python en PATH ^(instala el paquete con pip install -e .^)
+goto :run_python
+
+:run_venv
+set "_PYTHON=%_VENV_PY%"
+echo [INFO] Usando venv del repo: "%_VENV_PY%"
 
 REM === Ejecutar entrypoint canonico (single command) ===
 REM `criba gui` delega en criba_shadow_main.py, que:
@@ -66,9 +60,19 @@ REM   - verifica /health real antes de lanzar la UI
 REM   - reusa un backend ya corriente si existe y pasa health
 REM   - hace shutdown limpio del backend en el finally del proceso
 REM   - mantiene el estado fuera del bundle (CRIBASHADOW_HOME redirigible)
-pushd "%_CRIBA_DIR%"
+:run_python
+pushd "%_CRIBA_DIR%" || exit /b 1
 set "SUPRA_USE_MODEL=false"
 "%_PYTHON%" -m criba gui
+set "_EXIT_CODE=%ERRORLEVEL%"
+popd
+exit /b %_EXIT_CODE%
+
+:run_uv
+echo [INFO] venv no encontrado, usando uv run
+pushd "%_CRIBA_DIR%" || exit /b 1
+set "SUPRA_USE_MODEL=false"
+call uv run --locked --extra gui --extra api python -m criba gui
 set "_EXIT_CODE=%ERRORLEVEL%"
 popd
 exit /b %_EXIT_CODE%

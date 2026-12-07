@@ -721,11 +721,33 @@ def generate_with_provider(req: GenerateRequest, request: Request) -> dict[str, 
     }
 
 
-@app.get("/api/v1/projects", tags=["Taskmaster"])
-def list_projects(request: Request, limit: int = 20) -> dict[str, Any]:
-    """List recent Taskmaster projects."""
+@app.get(
+    "/api/v1/projects",
+    tags=["Taskmaster"],
+    openapi_extra={"parameters": [{
+        "name": "limit", "in": "query", "required": False,
+        "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+    }]},
+)
+def list_projects(request: Request) -> dict[str, Any]:
+    """List recent Taskmaster projects (limit 1–50, default 20)."""
+    # Parse after checking authority. FastAPI's integer validation would
+    # otherwise reject a malformed query before the private-read guard.
     _require_project_read_authority(request)
-    projects, storage_errors = state_manager.list_projects_with_errors(limit=limit)
+    requested = request.query_params.getlist("limit")
+    limit = requested[0] if requested else "20"
+    if len(requested) > 1 or not (1 <= len(limit) <= 2 and limit.isascii() and limit.isdecimal()):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Project list limit must be an integer between 1 and 50.",
+        )
+    count_limit = int(limit)
+    if not 1 <= count_limit <= 50:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Project list limit must be an integer between 1 and 50.",
+        )
+    projects, storage_errors = state_manager.list_projects_with_errors(limit=count_limit)
     return {
         "status": "success",
         "count": len(projects),

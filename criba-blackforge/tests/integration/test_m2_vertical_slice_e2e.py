@@ -85,32 +85,42 @@ class _RealSupra:
 
     def start(self) -> None:
         self.log_path.write_text("", encoding="utf-8")
-        handle = open(self.log_path, "a", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [str(SUPRA_PYTHON), "-m", "uvicorn", "supra_agentic.service:app",
-             "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "warning"],
-            cwd=str(REPO.parent / "supra"),
-            stdout=handle, stderr=subprocess.STDOUT,
-            env={
-                **os.environ,
-                "PYTHONPATH": str(SUPRA_SRC),
-                "SUPRA_STORAGE_DIR": str(self.storage),
-                "SUPRA_USE_MODEL": "false",
-            },
-        )
-        for _ in range(90):
-            try:
-                if httpx.get(f"{self.endpoint}/health", timeout=3.0).status_code == 200:
-                    return
-            except Exception:
-                pass
-            if self.proc.poll() is not None:
-                break
-            time.sleep(1.0)
-        raise AssertionError(
-            "el servidor SUPRA real no respondió /health: "
-            + self.log_path.read_text(encoding="utf-8")[-2000:]
-        )
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            self.proc = subprocess.Popen(
+                [str(SUPRA_PYTHON), "-m", "uvicorn", "supra_agentic.service:app",
+                 "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "warning"],
+                cwd=str(REPO.parent / "supra"),
+                stdout=handle, stderr=subprocess.STDOUT,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(SUPRA_SRC),
+                    "SUPRA_STORAGE_DIR": str(self.storage),
+                    "SUPRA_USE_MODEL": "false",
+                },
+            )
+        deadline = time.monotonic() + 16
+        try:
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    break
+                try:
+                    health = httpx.get(
+                        f"{self.endpoint}/health", timeout=1.0, trust_env=False
+                    )
+                    if health.status_code == 200 and health.json().get(
+                        "service"
+                    ) == "supra-agentic-taskmaster":
+                        return
+                except (httpx.RequestError, ValueError):
+                    pass
+                time.sleep(0.1)
+            raise AssertionError(
+                "el servidor SUPRA real no respondió /health: "
+                + self.log_path.read_text(encoding="utf-8")[-2000:]
+            )
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.proc is None:
@@ -120,10 +130,13 @@ class _RealSupra:
             self.proc.wait(timeout=20)
         except subprocess.TimeoutExpired:  # pragma: no cover - cleanup guard
             self.proc.kill()
+            self.proc.wait(timeout=5)
         self.proc = None
 
     def get_project(self, project_id: str) -> httpx.Response:
-        return httpx.get(f"{self.endpoint}/api/v1/projects/{project_id}", timeout=30.0)
+        return httpx.get(
+            f"{self.endpoint}/api/v1/projects/{project_id}", timeout=30.0, trust_env=False
+        )
 
 
 @dataclass
@@ -269,7 +282,7 @@ def slice_result(qapp):
         outcome.server_before_restart = response.json()
         strict = httpx.get(
             f"{supra.endpoint}/api/v1/projects/{outcome.project_id}",
-            params={"artifact_only": "true"}, timeout=30.0,
+            params={"artifact_only": "true"}, timeout=30.0, trust_env=False,
         )
         assert strict.status_code == 200, strict.text[:400]
         outcome.strict_before_restart = strict.json()
@@ -382,7 +395,7 @@ def test_slice_fails_closed_when_supra_is_unreachable(qapp, tmp_path, monkeypatc
     """No SUPRA means "not confirmed", never a fabricated success."""
     monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "no-local-model.json"))
     dead_port = _free_port()
-    os.environ["SUPRA_ENDPOINT"] = f"http://127.0.0.1:{dead_port}"
+    monkeypatch.setenv("SUPRA_ENDPOINT", f"http://127.0.0.1:{dead_port}")
     from criba.ui import actions
     from shadow_window import ShadowWindow
 
@@ -421,17 +434,24 @@ def QTestClick(window, qapp) -> None:  # noqa: N802 - test helper, not an API
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("SUPRA_TIMEOUT_SECONDS", "5")
         QTest.mouseClick(window.right_panel.supra_e2e, Qt.MouseButton.LeftButton)
+        assert getattr(window, "_supra_vertical_running", False), (
+            "La interfaz no admitió el click: " + window.errorBannerText.text()
+        )
+
+        def complete() -> bool:
+            return not window._live_workers and not window._supra_vertical_running
+
         loop = QEventLoop()
         timer = QTimer()
-        timer.timeout.connect(lambda: loop.quit() if not window._live_workers else None)
+        timer.timeout.connect(lambda: loop.quit() if complete() else None)
         timer.start(20)
         QTimer.singleShot(30_000, loop.quit)
         try:
-            if window._live_workers:
+            if not complete():
                 loop.exec()
         finally:
             timer.stop()
-        assert not window._live_workers, "Local SUPRA callback exceeded its 30s test budget"
+        assert complete(), "Local SUPRA callback exceeded its 30s test budget"
         qapp.processEvents()
 
 
@@ -461,7 +481,7 @@ def test_displayed_interpretation_crosses_real_button_tcp_and_restart(qapp, monk
         window.header.problem_input.setText(query)
         window.header.problem_input.returnPressed.emit()
         window.packet = actions.activate(query)
-        window.invent_sheet = {"query": query, "entries": entries}
+        window.invent_sheet = {"run_id": "1" * 32, "query": query, "entries": entries}
         window.candidates.set_interpreter_entries(entries)
         window.candidates.interpreter_next.click()
         qapp.processEvents()

@@ -46,7 +46,7 @@ def test_success_remains_smoke_only():
     assert smoke.assess_startup_trace(TRACE, False)["status"] == "STARTUP_SMOKE_FAIL"
 
 
-@pytest.mark.parametrize("after", ["ok", "error", "duplicate", "exit", "missing"])
+@pytest.mark.parametrize("after", ["ok", "error", "duplicate", "exit", "missing", "no_assets"])
 def test_survival_reobserves_trace_error_and_isolates_probe(tmp_path, monkeypatch, after):
     from types import SimpleNamespace
     exe = tmp_path / "CribaShadow.exe"
@@ -85,6 +85,12 @@ def test_survival_reobserves_trace_error_and_isolates_probe(tmp_path, monkeypatc
     monkeypatch.setattr(smoke, "os", SimpleNamespace(name="nt", environ={
         "CRIBASHADOW_HOME": "real-profile", "SUPRA_ENDPOINT": "external", "QT_QPA_PLATFORM": "offscreen",
         "CRIBASHADOW_BUNDLE_PROBE": "journey"}))
+    def asset_check(_home, _expected):
+        if after == "no_assets":
+            raise ValueError("Missing or stale packaged asset")
+        return {"index.html": "a" * 64}
+
+    monkeypatch.setattr(smoke, "verify_local_web_assets", asset_check)
     monkeypatch.setattr(smoke.subprocess, "Popen", launch)
     monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=sleep))
     report = smoke.smoke(exe)
@@ -94,3 +100,46 @@ def test_survival_reobserves_trace_error_and_isolates_probe(tmp_path, monkeypatc
     assert report["status"] == ("STARTUP_SMOKE_PASS" if after == "ok" else "STARTUP_SMOKE_FAIL")
     assert report["launcher_error_observed"] == (after == "error")
     assert report["desktop_visual_acceptance"] == "NOT_VERIFIED"
+
+
+
+@pytest.mark.parametrize("bad_path", [None, "/static/app.js", "/static/style.css"])
+def test_packaged_assets_compare_body_and_status_via_loopback(tmp_path, bad_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    content = {
+        "/": b"supra-index",
+        "/static/app.js": b"app-script",
+        "/static/canvas.js": b"canvas-script",
+        "/static/style.css": b"style",
+    }
+
+    class ReadOnlyFixture(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = content[self.path]
+            if self.path == bad_path:
+                body = b"stale"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    for path, data in content.items():
+        name = path.rsplit("/", 1)[-1] or "index.html"
+        (tmp_path / name).write_bytes(data)
+    with ThreadingHTTPServer(("127.0.0.1", 0), ReadOnlyFixture) as server:
+        (tmp_path / "supra-managed-port").write_text(
+            f"SUPRA_PORT_V1 {server.server_port}\n", encoding="ascii",
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            if bad_path is None:
+                assert len(smoke.verify_local_web_assets(tmp_path, tmp_path)) == 4
+            else:
+                with pytest.raises(ValueError, match="did not match"):
+                    smoke.verify_local_web_assets(tmp_path, tmp_path)
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)

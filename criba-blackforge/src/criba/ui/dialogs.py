@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from typing import Any
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -21,7 +23,7 @@ from PySide6.QtWidgets import (
 
 
 def ask_problem(win: Any) -> str | None:
-    """Captura del problema base (botón 1, Nueva idea)."""
+    """Return a nonblank problem, or None when the operator closes or cancels."""
     dlg = QDialog(win)
     dlg.setWindowTitle("Nueva idea — Problema base")
     dlg.setMinimumSize(560, 300)
@@ -30,30 +32,63 @@ def ask_problem(win: Any) -> str | None:
     title = QLabel("DEFINE EL PROBLEMA BASE")
     title.setObjectName("sectionTitle")
     lay.addWidget(title)
-    desc = QLabel("Describe el reto central a resolver. El motor generará "
-                  "ideas con los 16 operadores sobre este problema.")
+    desc = QLabel("Describe el reto central. Intro añade una línea; "
+                  "Ctrl+Intro confirma el problema.")
     desc.setObjectName("sectionDesc")
     desc.setWordWrap(True)
     lay.addWidget(desc)
     editor = QTextEdit()
+    editor.setObjectName("problemEditor")
+    editor.setAccessibleName("Problema base")
+    editor.setAcceptRichText(False)
+    editor.setTabChangesFocus(True)
     editor.setPlaceholderText("Ej.: Reducir el tiempo de auditoría de "
                               "dependencias sin añadir servicios externos…")
     lay.addWidget(editor, 1)
+    error = QLabel("Escribe el problema base antes de definirlo.")
+    error.setObjectName("problemInputError")
+    error.setWordWrap(True)
+    error.hide()
+    lay.addWidget(error)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                | QDialogButtonBox.StandardButton.Cancel)
     ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
     ok.setText("Definir problema")
     ok.setObjectName("primary")
+    ok.setToolTip("Definir problema (Ctrl+Intro)")
     cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
     cancel.setText("Cancelar")
     cancel.setObjectName("ghost")
-    buttons.accepted.connect(dlg.accept)
+    accepted_problem: str | None = None
+
+    def submit() -> None:
+        nonlocal accepted_problem
+        text = editor.toPlainText().strip()
+        if not text:
+            error.show()
+            editor.setAccessibleDescription(error.text())
+            editor.setFocus()
+            return
+        accepted_problem = text
+        dlg.accept()
+
+    def clear_error() -> None:
+        if not error.isHidden() and editor.toPlainText().strip():
+            error.hide()
+            editor.setAccessibleDescription("")
+
+    buttons.accepted.connect(submit)
     buttons.rejected.connect(dlg.reject)
+    editor.textChanged.connect(clear_error)
+    for sequence in ("Ctrl+Return", "Ctrl+Enter"):
+        shortcut = QShortcut(QKeySequence(sequence), dlg)
+        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(submit)
     lay.addWidget(buttons)
+    editor.setFocus()
     if dlg.exec() != QDialog.DialogCode.Accepted:
         return None
-    text = editor.toPlainText().strip()
-    return text or None
+    return accepted_problem
 
 
 def is_blackforge_history(packet: dict[str, Any]) -> bool:
@@ -159,7 +194,7 @@ def show_history(win: Any) -> dict[str, Any] | None:
                     verify_archived_invention(session)
                 elif is_blackforge_history(packet) or session.get("current_id") == "blackforge":
                     verify_blackforge_history(session)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OSError, sqlite3.Error) as exc:
                 QMessageBox.warning(
                     dlg, "Historial no verificable",
                     f"No se puede activar esta sesión: {exc}",

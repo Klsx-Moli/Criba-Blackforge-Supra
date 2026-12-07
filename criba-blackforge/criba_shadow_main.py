@@ -21,15 +21,16 @@ SUPRA_USE_MODEL=false, asi que no necesita ninguna llave fisica.
 
 from __future__ import annotations
 
+import errno
+import http.client
 import inspect
 import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
@@ -39,6 +40,9 @@ if TYPE_CHECKING:  # uvicorn se importa al arrancar, no al importar el launcher
 APP_NAME = "CribaShadow"
 LOCK_NAME = "CribaShadow.lock"
 SUPRA_LOG_NAME = "supra-server.log"
+SUPRA_PORT_NAME = "supra-managed-port"
+_PINNED_BIND_RETRY_SECONDS = 3.0
+_BIND_RETRY_ERRORS = {errno.EADDRINUSE, errno.EACCES, 10048, 10013}
 
 
 # --------------------------------------------------------------------------
@@ -156,17 +160,32 @@ def acquire_single_instance(root: Path) -> tuple[bool, str]:
         if _LOCK_HANDLE is not None:
             return False, f"{APP_NAME} ya ha adquirido el bloqueo en este proceso."
         try:
+            resolved_lock = lock.resolve()
             handle = lock.open("a+b")
         except OSError as exc:
-            return False, f"No se pudo abrir el bloqueo de {APP_NAME}: {exc}"
+            return False, f"No se pudo abrir el bloqueo de {APP_NAME} ({type(exc).__name__})."
         try:
             _lock_handle(handle)
-        except OSError:
+        except OSError as exc:
             handle.close()
+            contended = (
+                exc.errno in {errno.EAGAIN, errno.EACCES, errno.EDEADLK}
+                or getattr(exc, "winerror", None) in {32, 33}
+            )
+            if not contended:
+                return False, f"No se pudo adquirir el bloqueo del perfil ({type(exc).__name__})."
             try:
                 other = json.loads(lock.read_text(encoding="utf-8"))
-                pid = other.get("pid", "?")
-                started = other.get("started", "?")
+                raw_pid = other.get("pid")
+                raw_started = other.get("started")
+                pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else "?"
+                if (
+                    isinstance(raw_started, str) and len(raw_started) == 19
+                    and all(char in "0123456789- :" for char in raw_started)
+                ):
+                    started = raw_started
+                else:
+                    started = "?"
             except (OSError, ValueError, TypeError, AttributeError):
                 pid, started = "desconocido", "desconocida"
             return False, (
@@ -190,7 +209,7 @@ def acquire_single_instance(root: Path) -> tuple[bool, str]:
                 handle.close()
             raise
         _LOCK_HANDLE = handle
-        _LOCK_PATH = lock.resolve()
+        _LOCK_PATH = resolved_lock
         return True, ""
 
 
@@ -213,9 +232,122 @@ def release_single_instance(root: Path) -> None:
 # 2. SUPRA: conectar si responde, arrancar si no, decir la verdad si falla
 # --------------------------------------------------------------------------
 def free_port() -> int:
+    """Compatibility helper for callers that only need a candidate port."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _reserve_loopback_listener(preferred_port: int = 0, *, fallback: bool = True) -> socket.socket:
+    """Keep the loopback binding until the in-process server takes ownership."""
+    ports = (preferred_port, 0) if preferred_port and fallback else (preferred_port,)
+    for port in ports:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name == "nt":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                # Permit same-port restart after our accepted sockets enter
+                # TIME_WAIT. Do not use SO_REUSEPORT: two live listeners must
+                # never share this origin.
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", port))
+            listener.listen(socket.SOMAXCONN)
+            return listener
+        except BaseException as exc:
+            listener.close()
+            # Only a requested port may fall back. The ephemeral bind failing
+            # is a real startup error, not a reason to adopt another service.
+            if not (
+                fallback and port and isinstance(exc, OSError)
+                and exc.errno in _BIND_RETRY_ERRORS
+            ):
+                raise
+    raise RuntimeError("SUPRA no pudo reservar un puerto local.")
+
+
+def _reserve_pinned_listener(port: int) -> socket.socket:
+    # A previous process may have just closed its exclusive Winsock listener.
+    # Retry only that SAME port briefly. Never probe/adopt its occupant or
+    # silently change the origin used by durable batch recovery.
+    deadline = time.monotonic() + _PINNED_BIND_RETRY_SECONDS
+    while True:
+        try:
+            return _reserve_loopback_listener(port, fallback=False)
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if exc.errno not in _BIND_RETRY_ERRORS or remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+
+
+def _port_record(port: int) -> bytes:
+    return f"SUPRA_PORT_V1 {port}\n".encode("ascii")
+
+
+def _managed_port_path(profile: Path) -> Path:
+    if _LOCK_HANDLE is None or _LOCK_PATH != (profile / LOCK_NAME).resolve():
+        raise RuntimeError("Se necesita el bloqueo del perfil para fijar el puerto de SUPRA.")
+    return profile / SUPRA_PORT_NAME
+
+
+def _read_managed_port(profile: Path) -> int | None:
+    path = _managed_port_path(profile)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeError("El registro de puerto de SUPRA no es un archivo regular.")
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(64)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeError("No se pudo leer el puerto de SUPRA del perfil.") from None
+    try:
+        port = int(data.split()[1])
+        if not 1024 <= port <= 65535 or data != _port_record(port):
+            raise ValueError
+    except (IndexError, ValueError):
+        raise RuntimeError(
+            "El registro de puerto de SUPRA no es válido; no se reescribe."
+        ) from None
+    return port
+
+
+def _pin_managed_port(profile: Path, port: int) -> None:
+    """Atomically publish a ready listener's port under the profile writer lock."""
+    if not 1024 <= port <= 65535:
+        raise RuntimeError("SUPRA no obtuvo un puerto manejado válido.")
+    path = _managed_port_path(profile)
+    existing = _read_managed_port(profile)
+    if existing is not None:
+        if existing != port:
+            raise RuntimeError("El puerto de SUPRA cambió respecto al perfil; no se reescribe.")
+        return
+    pending: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=profile, prefix=".supra-port-", delete=False
+        ) as handle:
+            pending = Path(handle.name)
+            handle.write(_port_record(port))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(pending, path)
+        pending = None
+        if os.name != "nt":
+            directory = os.open(profile, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    except OSError:
+        raise RuntimeError("No se pudo guardar el puerto de SUPRA del perfil.") from None
+    finally:
+        if pending is not None:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass  # Do not mask the failed publication diagnostic.
 
 
 def endpoint_port(endpoint: str) -> int:
@@ -244,29 +376,29 @@ def health_ok(endpoint: str, timeout: float = 2.0) -> bool:
             or parsed.fragment
         ):
             return False
-        url = f"{endpoint.rstrip('/')}/health"
-        request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        class _NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-
-        # A local health check must not contact a redirected target or inherit
-        # a global proxy. Reject before any request to a second endpoint.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-        with opener.open(request, timeout=timeout) as response:
-            if response.status != 200 or response.geturl() != url:
-                return False
-            raw = response.read(1_048_577)
-            if len(raw) > 1_048_576:
-                return False
-            payload = json.loads(raw)
+        # Do not initialize a general HTTPS/proxy opener for a plain local
+        # readiness check: that can fail in a frozen runtime before any
+        # request is sent. A direct HTTP connection also cannot redirect.
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port or 80,
+                                                 timeout=timeout)
+        try:
+            connection.request("GET", "/health", headers={"Accept": "application/json"})
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return False
+                raw = response.read(1_048_577)
+        finally:
+            connection.close()
+        if len(raw) > 1_048_576:
+            return False
+        payload = json.loads(raw)
         return (
             isinstance(payload, dict)
             and payload.get("status") == "healthy"
             and payload.get("service") == "supra-agentic-taskmaster"
             and isinstance(payload.get("storage"), dict)
         )
-    except (urllib.error.URLError, OSError, ValueError, TypeError, UnicodeError):
+    except (http.client.HTTPException, OSError, ValueError, TypeError):
         return False
 
 _STREAM_LOCK = threading.Lock()
@@ -333,13 +465,19 @@ def flush_bound_streams() -> None:
 class SupraServer:
     """SUPRA real en un hilo de este mismo proceso, con parada limpia."""
 
-    def __init__(self, endpoint: str, storage: Path, log_path: Path) -> None:
-        self.endpoint = endpoint
+    def __init__(self, endpoint: str | None, storage: Path, log_path: Path, *,
+                 managed_profile: Path | None = None) -> None:
+        if endpoint is not None and managed_profile is not None:
+            raise ValueError("Un perfil manejado no puede usar un endpoint prestado.")
+        self._configured_endpoint = endpoint
+        self._managed_profile = managed_profile
+        self.endpoint = endpoint or ""
         self.storage = storage
         self.log_path = log_path
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self.bound_streams: tuple[TextIO, ...] = ()
+        self._failure: str | None = None
 
     # Kwarg que se代号 en una version antigua de uvicorn y que no existe en
     # 0.52/0.53. Se listan para que el guard de arriba sea explicito y para que
@@ -347,27 +485,26 @@ class SupraServer:
     _UNSUPPORTED_CONFIG_KWARGS = {"install_signal_handlers"}
 
     def start(self, wait_s: float = 60.0) -> tuple[bool, str]:
+        if self._thread is not None and self._thread.is_alive():
+            return self._wait_ready(wait_s)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.bound_streams = ensure_streams(self.log_path)
-        port = endpoint_port(self.endpoint)
-        already_healthy = health_ok(self.endpoint)
-        if not already_healthy:
-            port = free_port()  # el puerto pedido está ocupado: usa uno libre y no chocas
-            self.endpoint = f"http://127.0.0.1:{port}"
-        # SupraClient lee este valor. Sin publicarlo, la UI podía arrancar el
-        # servidor en un puerto real y enviar el dossier al 8000 por defecto.
-        os.environ["SUPRA_ENDPOINT"] = self.endpoint
+        # An explicit borrower may opt into its configured service. The
+        # managed launcher passes None and never even probes an occupied port.
+        configured = self._configured_endpoint
+        if self._thread is None and configured and health_ok(configured):
+            self.endpoint = configured
+            os.environ["SUPRA_ENDPOINT"] = self.endpoint
+            return True, self.endpoint
+        pinned = (
+            _read_managed_port(self._managed_profile)
+            if self._managed_profile is not None else None
+        )
         os.environ["SUPRA_STORAGE_DIR"] = str(self.storage)
         os.environ["SUPRA_USE_MODEL"] = "false"
 
-        # Reuse a healthy backend without starting another server.
-        # Preserve ownership: repeated start() on our own instance must
-        # retain the references that stop() needs for cleanup.
-        if already_healthy:
-            return True, self.endpoint
-
         import uvicorn
-        from supra_agentic.service import app
+        from supra_agentic.service import app, state_manager
 
         # uvicorn 0.52/0.53: el control de senales vive en Server.capture_signals(),
         # no en Config, y ya es seguro en un hilo (si el hilo actual no es el
@@ -380,6 +517,10 @@ class SupraServer:
             raise RuntimeError(
                 f"estos kwargs no existen en uvicorn {uvicorn.__version__}: {unexpected}"
             )
+        if "sockets" not in inspect.signature(uvicorn.Server.run).parameters:
+            raise RuntimeError("La versión de Uvicorn no admite un listener local reservado.")
+        if configured is None and state_manager.storage_dir.resolve() != self.storage.resolve():
+            raise RuntimeError("SUPRA se inicializó con un perfil de almacenamiento distinto.")
 
         # use_colors=False: en una app de ventana no hay terminal, y el
         # DefaultFormatter de uvicorn acaba llamando a sys.stdout/sys.stderr
@@ -389,24 +530,67 @@ class SupraServer:
         # depender. El fallo real de 2026-10-03 fue:
         #   ValueError: Unable to configure formatter 'default'
         #   AttributeError: 'NoneType' object has no attribute 'isatty'
-        config = uvicorn.Config(
-            app,
-            host="127.0.0.1",
-            port=port,
-            log_level="warning",
-            use_colors=False,
-        )
-        self._server = uvicorn.Server(config)
-        self._thread = threading.Thread(target=self._server.run, name="supra-uvicorn", daemon=True)
-        self._thread.start()
+        try:
+            listener = (
+                _reserve_pinned_listener(pinned) if pinned is not None
+                else _reserve_loopback_listener(endpoint_port(configured) if configured else 0)
+            )
+        except OSError as exc:
+            if pinned is not None:
+                return False, (
+                    f"No se pudo reservar el puerto SUPRA {pinned} del perfil "
+                    f"({type(exc).__name__}). No se cambiará el origen."
+                )
+            raise
+        try:
+            port = int(listener.getsockname()[1])
+            self.endpoint = f"http://127.0.0.1:{port}"
+            config = uvicorn.Config(
+                app, host="127.0.0.1", port=port, log_level="warning",
+                use_colors=False, timeout_graceful_shutdown=10,
+            )
+            server = uvicorn.Server(config)
+            self._failure = None
+            thread = threading.Thread(
+                target=self._serve_owned, args=(server, listener),
+                name="supra-uvicorn", daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            listener.close()
+            raise
+        self._server = server
+        self._thread = thread
+        return self._wait_ready(wait_s)
 
+    def _serve_owned(self, server: uvicorn.Server, listener: socket.socket) -> None:
+        try:
+            server.run(sockets=[listener])
+        except (Exception, SystemExit) as exc:
+            self._failure = type(exc).__name__
+        finally:
+            listener.close()
+
+    def _wait_ready(self, wait_s: float) -> tuple[bool, str]:
         deadline = time.monotonic() + wait_s
+        thread = self._thread
+        server = self._server
         while time.monotonic() < deadline:
-            if health_ok(self.endpoint):
-                return True, self.endpoint
-            if not self._thread.is_alive():
+            if thread is None or server is None or not thread.is_alive() or server.should_exit:
                 break
-            time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if (server.started and health_ok(self.endpoint, timeout=min(2.0, remaining))
+                    and thread.is_alive()):
+                # Publish only a confirmed endpoint of the server we own.
+                if self._managed_profile is not None:
+                    _pin_managed_port(self._managed_profile, endpoint_port(self.endpoint))
+                if not thread.is_alive():
+                    break
+                os.environ["SUPRA_ENDPOINT"] = self.endpoint
+                return True, self.endpoint
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
         return False, self._why_not()
 
     def _why_not(self) -> str:
@@ -417,21 +601,25 @@ class SupraServer:
         reason = f"SUPRA no respondio /health. endpoint={self.endpoint} storage={self.storage}"
         if self._thread is not None and not self._thread.is_alive():
             reason += " El hilo del servidor murio al arrancar."
+        if self._failure:
+            reason += f" Tipo de fallo: {self._failure}."
         if tail:
             reason += "\n\n--- ultimo log de SUPRA ---\n" + tail
         else:
             reason += "\n(No hay log: revisa que el paquete traiga supra_agentic.)"
         return reason
 
-    def stop(self) -> None:
+    def stop(self, *, wait_s: float = 15.0) -> bool:
+        """Return whether the owned thread actually stopped within the bound."""
         if self._server is not None:
             self._server.should_exit = True
         if self._thread is not None:
-            self._thread.join(timeout=15.0)
+            self._thread.join(timeout=wait_s)
         # Los streams NO se cierran aqui: viven con el proceso. Cerrarlos
         # dejaria a logging escribiendo sobre un descriptor cerrado, que es
         # justo el fallo que ensure_streams viene a evitar.
         flush_bound_streams()
+        return self._thread is None or not self._thread.is_alive()
 
 
 # --------------------------------------------------------------------------
@@ -458,15 +646,28 @@ def configure_frozen_gui_environment() -> None:
 
 
 def main() -> int:
-    root = data_root()
+    try:
+        root = data_root()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _fatal(
+            "Perfil de datos no disponible",
+            f"No se pudo preparar el perfil ({type(exc).__name__}).",
+        )
     _startup_trace(root, "main:entered")
-    lock_ok, lock_msg = acquire_single_instance(root)
+    try:
+        lock_ok, lock_msg = acquire_single_instance(root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _fatal(
+            "Bloqueo del perfil no disponible",
+            f"No se pudo preparar el bloqueo ({type(exc).__name__}).",
+        )
     _startup_trace(root, f"lock:{lock_ok}")
     if not lock_ok:
-        return _fatal("Ya hay otra instancia abierta", lock_msg)
+        return _fatal("No se pudo abrir el perfil", lock_msg)
 
     log_handle = None
     supra: SupraServer | None = None
+    shutdown_confirmed = True
     try:
         os.environ["CRIBASHADOW_HOME"] = str(root)
         # A relative explicit model config must keep its meaning in the child.
@@ -489,10 +690,16 @@ def main() -> int:
             os.environ["SUPRA_ENDPOINT"] = configured_endpoint
             print(f"[{APP_NAME}] SUPRA configurado en {configured_endpoint}.")
         else:
-            endpoint = f"http://127.0.0.1:{free_port()}"
-            supra = SupraServer(endpoint, root / "supra_state", log_path)
+            supra = SupraServer(None, root / "supra_state", log_path, managed_profile=root)
             ok, info = supra.start()
             if not ok:
+                _startup_trace(root, "supra:failed")
+                # Windowed builds can have no console. Preserve a reason for
+                # the exact launch even if the native error modal stays open.
+                try:
+                    (root / "logs" / "launcher-error.log").write_text(info, encoding="utf-8")
+                except OSError:
+                    pass
                 return _fatal("No se pudo arrancar SUPRA", info)
             print(f"[{APP_NAME}] SUPRA propio arrancado en {info}")
 
@@ -524,7 +731,7 @@ def main() -> int:
         if probe_mode:
             from shadow_bundle_probe import start_bundle_probe
             start_bundle_probe(app, window, root, probe_mode)
-        return int(app.exec())
+        exit_code = int(app.exec())
     except Exception as exc:  # noqa: BLE001 - aqui el error real es el producto
         import traceback
 
@@ -535,13 +742,28 @@ def main() -> int:
             error_path.write_text(detail, encoding="utf-8")
         except OSError:
             pass
-        return _fatal("Fallo al arrancar", detail)
+        exit_code = _fatal("Fallo al arrancar", detail)
     finally:
         if supra is not None:
-            supra.stop()
-        if log_handle is not None:
-            log_handle.close()
-        release_single_instance(root)
+            try:
+                shutdown_confirmed = supra.stop()
+            except Exception:
+                shutdown_confirmed = False
+        try:
+            if log_handle is not None:
+                log_handle.close()
+        finally:
+            if shutdown_confirmed:
+                release_single_instance(root)
+            else:
+                # Keep the OS lock until process exit. A timed-out owned worker
+                # may still be writing to this profile.
+                _startup_trace(root, "supra:shutdown-unconfirmed")
+    if not shutdown_confirmed and exit_code == 0:
+        return _fatal(
+            "Cierre de SUPRA no confirmado", "El servidor local no terminó dentro del plazo."
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

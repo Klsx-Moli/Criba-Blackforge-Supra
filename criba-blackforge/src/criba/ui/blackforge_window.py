@@ -7,6 +7,7 @@ Engine/catalog behaviour remains local and deterministic.
 
 from __future__ import annotations
 
+import math
 import random
 from datetime import datetime
 from typing import Any
@@ -75,22 +76,27 @@ def _catalog_snapshot() -> dict[str, Any]:
     }
 
 
-def _risk_text(value: str) -> str:
-    key = (value or "medium").lower()
+def _risk_text(value: object) -> str:
+    key = value.strip().casefold() if isinstance(value, str) else ""
     if key in {"high", "medium_high", "critical"}:
         return "Alto"
-    if key in {"low"}:
+    if key == "low":
         return "Bajo"
-    return "Medio"
+    if key in {"medium", "moderate"}:
+        return "Medio"
+    return "No evaluado"
 
 
-def _novelty_text(value: float) -> str:
-    score = float(value or 0)
-    if score >= 17:
+def _novelty_text(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "Sin dato"
+    if not math.isfinite(value) or not 0 <= value <= 20:
+        return "Sin dato"
+    if value >= 17:
         return "Muy alta"
-    if score >= 13:
+    if value >= 13:
         return "Alta"
-    return "Media"
+    return "Baja" if value == 0 else "Media"
 
 
 def _priority_text(value: str) -> str:
@@ -173,7 +179,7 @@ class PillDelegate(QStyledItemDelegate):
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         lowered = text.casefold()
         if index.column() == 4:
-            fg, bg = QColor("#41D77A"), QColor(11, 61, 34, 205)
+            fg, bg = QColor("#C8CDD0"), QColor(39, 45, 49, 210)
         elif "crítica" in lowered or "alto" in lowered:
             fg, bg = QColor("#FF6B4A"), QColor(70, 25, 20, 210)
         elif "alta" in lowered or "medio" in lowered:
@@ -625,7 +631,12 @@ class BlackforgeWindow(QMainWindow):
         self._store: Any = None
         self.tokens: Tokens = load_tokens(DATA_ROOT / "theme_blackforge.json")
         self.t = self.tokens
-        self.snapshot = _catalog_snapshot()
+        self._catalog_unavailable = False
+        try:
+            self.snapshot = _catalog_snapshot()
+        except (OSError, ValueError):
+            self.snapshot = {"records": 0, "families": 0, "top": []}
+            self._catalog_unavailable = True
         self.mode = "optimized"
         self.initial_query = query.strip()
         self._lottery_engine: Any = None
@@ -687,6 +698,7 @@ class BlackforgeWindow(QMainWindow):
         content_layout.addWidget(center, 1)
 
         right_scroll = QScrollArea()
+        self.right_scroll = right_scroll
         right_scroll.setObjectName("bfRightScroll")
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -715,6 +727,10 @@ class BlackforgeWindow(QMainWindow):
             button.clicked.connect(
                 lambda checked=False, selected=key: self._select_navigation(selected)
             )
+            if key == "workbench":
+                button.setEnabled(False)
+                button.setToolTip("No disponible desde este panel de lectura.")
+                button.setAccessibleDescription("No disponible desde este panel de lectura.")
             self.nav_buttons[key] = button
             layout.addWidget(button)
         layout.addStretch(1)
@@ -751,7 +767,7 @@ class BlackforgeWindow(QMainWindow):
         heading.setSpacing(1)
         self.mode_heading = QLabel("MODO OPTIMIZADO")
         self.mode_heading.setObjectName("bfTopMode")
-        self.status_subtitle = QLabel("Motor de innovación activo")
+        self.status_subtitle = QLabel("Catálogo local · sin comprobación de ejecución")
         self.status_subtitle.setObjectName("bfTopSubtitle")
         subtitle_font = QFont("Segoe UI")
         subtitle_font.setPixelSize(12)
@@ -779,7 +795,9 @@ class BlackforgeWindow(QMainWindow):
         self.back_button.setObjectName("bfBackButton")
         self.back_button.setAccessibleName("Volver a CRIBA")
         self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.back_button.setToolTip("Cerrar BLACKFORGE y volver a CRIBA")
+        self.back_button.setToolTip(
+            "Cerrar BLACKFORGE. Si lo abriste desde CRIBA, vuelve a la ventana original."
+        )
         self.back_button.setFixedSize(34, 32)
         self.back_button.clicked.connect(self.close)
         layout.addWidget(self.back_button)
@@ -798,9 +816,9 @@ class BlackforgeWindow(QMainWindow):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 18, 14, 8)
         layout.setSpacing(9)
-        title = QLabel("IDEAS GENERADAS (TOP 5)")
-        title.setObjectName("bfCardTitle")
-        layout.addWidget(title)
+        self.ideas_title_label = QLabel("CATÁLOGO · VISTA PREVIA")
+        self.ideas_title_label.setObjectName("bfCardTitle")
+        layout.addWidget(self.ideas_title_label)
 
         self.ideas_model = IdeasTableModel()
         self.ideas_table = QTableView()
@@ -813,15 +831,13 @@ class BlackforgeWindow(QMainWindow):
         self.ideas_table.setItemDelegate(PillDelegate(self.ideas_table))
         self.ideas_table.setShowGrid(False)
         self.ideas_table.setAlternatingRowColors(False)
-        self.ideas_table.setSelectionMode(QTableView.SelectionMode.NoSelection)
+        self.ideas_table.setAccessibleName("Catálogo y propuestas BLACKFORGE")
+        self.ideas_table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self.ideas_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.ideas_table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-        self.ideas_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.ideas_table.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.ideas_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
+        self.ideas_table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.ideas_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.ideas_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.ideas_table.verticalHeader().setVisible(False)
         self.ideas_table.verticalHeader().setDefaultSectionSize(34)
         header = self.ideas_table.horizontalHeader()
@@ -831,12 +847,13 @@ class BlackforgeWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         for column in (3, 4, 5):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            self.ideas_table.setColumnWidth(column, 78)
+            self.ideas_table.setColumnWidth(column, 98 if column == 3 else 78)
         layout.addWidget(self.ideas_table, 1)
         self.idea_detail_label = QLabel(
-            "Ejecuta una generación para ver la propuesta explicada en lenguaje natural."
+            "Vista previa local: los registros del catálogo no son resultados de esta sesión."
         )
         self.idea_detail_label.setObjectName("bfIdeaDetail")
+        self.idea_detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.idea_detail_label.setWordWrap(True)
         self.idea_detail_label.setMaximumHeight(58)
         layout.addWidget(self.idea_detail_label)
@@ -851,7 +868,8 @@ class BlackforgeWindow(QMainWindow):
         layout.setSpacing(10)
         layout.addWidget(self._build_modes_panel())
         layout.addWidget(self._build_models_panel())
-        layout.addWidget(self._build_verification_panel())
+        self.verification_panel = self._build_verification_panel()
+        layout.addWidget(self.verification_panel)
         layout.addStretch(1)
         return column
 
@@ -995,13 +1013,21 @@ class BlackforgeWindow(QMainWindow):
         layout.setContentsMargins(14, 15, 14, 8)
         layout.setSpacing(20)
         layout.addWidget(_section_header("verify", "VERIFICACIÓN Y TRAZABILIDAD"))
+        notice = QLabel(
+            "Estado sin comprobar: este panel no acredita autorización ni ejecución."
+        )
+        notice.setWordWrap(True)
+        notice.setObjectName("bfVerifyTitle")
+        self.verification_notice = notice
+        notice.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        layout.addWidget(notice)
         row = QHBoxLayout()
         row.setSpacing(6)
         specs = (
-            ("verify", "JUEZ /\nVERIFICADOR", "Activo"),
-            ("draw", "SORTEOS\nREALES", "Registrados"),
-            ("fingerprint", "TRAZABILIDAD", "Completa"),
-            ("results", "RESULTADOS\nESTRUCTURADOS", "Disponibles"),
+            ("verify", "JUEZ /\nVERIFICADOR", "Sin comprobar"),
+            ("draw", "REGISTRO\nDE SORTEOS", "Sin comprobar"),
+            ("fingerprint", "TRAZABILIDAD", "Sin comprobar"),
+            ("results", "RESULTADOS\nESTRUCTURADOS", "Sin comprobar"),
         )
         for icon, title, status in specs:
             tile = QFrame()
@@ -1012,14 +1038,15 @@ class BlackforgeWindow(QMainWindow):
             tile_layout.setContentsMargins(5, 7, 5, 6)
             tile_layout.setSpacing(4)
             tile_layout.addWidget(
-                LineIcon(icon, 38, active=True), 0, Qt.AlignmentFlag.AlignHCenter
+                LineIcon(icon, 38), 0, Qt.AlignmentFlag.AlignHCenter
             )
             title_label = QLabel(title)
             title_label.setObjectName("bfVerifyTitle")
             title_label.setMinimumWidth(0)
             title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            status_label = QLabel(f"●  {status}")
-            status_label.setObjectName("bfVerifyStatus")
+            status_label = QLabel(status)
+            status_label.setObjectName("bfVerifyTitle")
+            status_label.setWordWrap(True)
             status_label.setMinimumWidth(0)
             status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             tile_layout.addWidget(title_label, 1)
@@ -1029,25 +1056,33 @@ class BlackforgeWindow(QMainWindow):
         return panel
 
     def _populate_catalog_rows(self) -> None:
+        self.ideas_title_label.setText("CATÁLOGO · VISTA PREVIA")
         rows: list[tuple[str, ...]] = []
+        if self._catalog_unavailable:
+            self.status_subtitle.setText("Catálogo local no disponible")
+            self.idea_detail_label.setText("No se pudo leer el catálogo. No hay filas confirmadas.")
+        elif not self.snapshot["top"]:
+            self.idea_detail_label.setText("El catálogo local está vacío.")
         for index, record in enumerate(self.snapshot["top"], start=1):
             rows.append(
                 (
                     str(index),
-                    str(record.get("title") or "Idea técnica verificable"),
+                    str(record.get("title") or "Registro sin título"),
                     str(
                         record.get("functional_category_primary")
                         or record.get("source_family")
                         or "Análisis + IA"
                     ),
-                    _risk_text(str(record.get("risk_level") or "medium")),
-                    _novelty_text(float(record.get("uniqueness_score", 0) or 0)),
+                    _risk_text(record.get("risk_level")),
+                    _novelty_text(record.get("uniqueness_score")),
                     _priority_text(str(record.get("activation_tier") or "")),
                 )
             )
         self.ideas_model.set_rows(rows)
 
     def _select_navigation(self, key: str) -> None:
+        if key == "workbench":
+            return
         for name, button in self.nav_buttons.items():
             button.setChecked(name == key)
         if key == "associative":
@@ -1056,10 +1091,11 @@ class BlackforgeWindow(QMainWindow):
             self._select_mode("pure")
         elif key == "generation":
             self._select_mode(self.mode)
-        elif key == "workbench":
-            from PySide6.QtCore import QUrl
-            from PySide6.QtGui import QDesktopServices
-            QDesktopServices.openUrl(QUrl("http://localhost:8080/workbench"))
+        elif key == "home":
+            self.ideas_table.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif key == "verify":
+            self.right_scroll.ensureWidgetVisible(self.verification_notice, 12, 12)
+            self.verification_notice.setFocus(Qt.FocusReason.OtherFocusReason)
         elif key == "models":
             self._open_models()
         elif key == "history":
@@ -1202,6 +1238,7 @@ class BlackforgeWindow(QMainWindow):
                     selected_index=result.get("selected_index", 0),
                 )
                 self._proposal_dialog.show()
+                self.ideas_title_label.setText("PROPUESTAS · MECANISMOS NO VALIDADOS")
                 self.ideas_model.set_rows([
                     (str(index), str(entry.get("hipotesis") or entry["title"]),
                      " + ".join(entry.get("methods", [])), "Sin evaluar",
@@ -1218,15 +1255,8 @@ class BlackforgeWindow(QMainWindow):
             rows: list[tuple[str, ...]] = []
             for index, idea in enumerate(ideas[:5], start=1):
                 formatted = format_idea(idea, "es", index - 1)
-                convergence = idea.get("convergence") or {}
-                viability = float(convergence.get("viability", 0.8) or 0.8)
-                risk = (
-                    "Alto"
-                    if viability < 0.5
-                    else "Medio"
-                    if viability < 0.7
-                    else "Bajo"
-                )
+                # Feasibility is not a risk assessment.
+                risk = _risk_text(idea.get("risk_level"))
                 rows.append(
                     (
                         str(index),
@@ -1237,7 +1267,10 @@ class BlackforgeWindow(QMainWindow):
                         str(formatted["quality"]),
                     )
                 )
+            self.ideas_title_label.setText("RESULTADOS MOSTRADOS · NO VALIDADOS")
             self.ideas_model.set_rows(rows)
+            if not rows:
+                self.idea_detail_label.setText("No hay resultados para mostrar.")
             if rows:
                 lead = ideas[0]
                 detail = str(lead.get("description") or "").strip()
@@ -1280,13 +1313,13 @@ class BlackforgeWindow(QMainWindow):
 
     def _on_generation_error(self, message: str) -> None:
         self._set_busy(False)
-        first_line = message.splitlines()[0]
+        first_line = next(iter(message.splitlines()), "Sin detalle disponible")
         QMessageBox.warning(
             self,
             "BLACKFORGE",
             f"No se pudo completar la generación:\n{first_line}",
         )
-        self.status_subtitle.setText("Motor disponible · generación no completada")
+        self.status_subtitle.setText("Generación no completada · revisa el aviso")
 
     def _open_models(self) -> None:
         from .model_settings_dialog import open_model_settings
@@ -1643,7 +1676,8 @@ QTableView#bfIdeasTable {{
     color: #C6C7C5;
     font-size: 10px;
     font-weight: 400;
-    selection-background-color: transparent;
+    selection-background-color: #374750;
+    selection-color: #FFFFFF;
     gridline-color: #202528;
 }}
 QTableView#bfIdeasTable::item {{
