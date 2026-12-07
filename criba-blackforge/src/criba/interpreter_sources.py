@@ -189,7 +189,8 @@ def discover_models(source: str) -> SourceCatalog:
             payload = _read_opencode() if source == "opencode" else _get_local_json(source)
     except HTTPError as exc:
         # Emit a status code only; upstream errors and URLs may contain secrets.
-        raise ValueError(f"CATALOG_HTTP_{exc.code}: el servicio local rechazó el catálogo.") from None
+        status = f"CATALOG_HTTP_{exc.code}"
+        raise ValueError(f"{status}: el servicio rechazó el catálogo.") from None
     except (OSError, URLError, ValueError, UnicodeError):
         if source == "openrouter":
             raise ValueError("OpenRouter: no se pudo leer el catálogo público.") from None
