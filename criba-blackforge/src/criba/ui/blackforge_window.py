@@ -420,6 +420,7 @@ class ForgeNavButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(68)
         self.setObjectName("bfNavButton")
+        self.setAccessibleName(text)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(22, 0, 16, 0)
         layout.setSpacing(18)
