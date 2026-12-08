@@ -861,6 +861,7 @@ def enhance_ideas_with_model(
         deadline = time.monotonic() + 30.0
         semantic_ideas: list[SemanticIdea] = []
         chunk_errors: list[str] = []
+        context_limit: LocalContextLimitError | None = None
         for offset in range(0, len(selected), SEMANTIC_BATCH_SIZE):
             if time.monotonic() > deadline:
                 chunk_errors.append("timeout global de 30s agotado")
@@ -876,6 +877,7 @@ def enhance_ideas_with_model(
                 )
                 semantic_ideas.extend(batch.ideas)
             except LocalContextLimitError as exc:
+                context_limit = exc
                 chunk_errors.append(str(exc))
                 # An explicit rejection means no completion was produced. Retry
                 # only once, on a smaller sample, and keep the original ranking.
@@ -932,6 +934,11 @@ def enhance_ideas_with_model(
         }
         if chunk_errors:
             metadata["error"] = "; ".join(chunk_errors)
+        if context_limit is not None:
+            metadata["context_limit"] = {
+                "requested_tokens": context_limit.requested,
+                "available_tokens": context_limit.available,
+            }
         return enhanced, metadata
     except ModelRuntimeError as exc:
         return originals, {

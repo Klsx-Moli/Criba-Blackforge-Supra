@@ -583,6 +583,19 @@ def _render_generation_model_status(win: Any, packet: dict[str, Any]) -> None:
             "candidate_count", len(ideas) if isinstance(ideas, list) else enhanced_count,
         ))
         suffix = " · respuesta parcial" if semantic.get("status") == "partial" else ""
+        context = semantic.get("context_limit")
+        if suffix and isinstance(context, dict):
+            required = context.get("requested_tokens")
+            available = context.get("available_tokens")
+            if (
+                type(required) is int
+                and type(available) is int
+                and 0 < available < required <= 999_999_999
+            ):
+                suffix += (
+                    f" · Contexto: {required} necesarios, {available} disponibles. "
+                    "Amplíalo en Modelos IA y reinicia llama-server si está abierto."
+                )
         _activity(
             win,
             "orange" if semantic.get("status") == "partial" else "cyan",

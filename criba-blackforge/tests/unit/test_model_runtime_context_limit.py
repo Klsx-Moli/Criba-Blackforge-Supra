@@ -70,6 +70,7 @@ def test_confirmed_context_rejection_retries_only_top_two_with_original_ids(monk
     assert meta["status"] == "partial"
     assert meta["enhanced_count"] == 2
     assert meta["deterministic_remainder"] == 10
+    assert meta["context_limit"] == {"requested_tokens": 3064, "available_tokens": 2048}
     assert "Contexto" in meta["error"]
     assert [row["score"] for row in actual] == list(range(12))
     assert actual[2:] == originals[2:]
