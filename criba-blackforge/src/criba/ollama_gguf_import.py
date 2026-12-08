@@ -76,10 +76,31 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _check_file(path: Path, source: BinaryIO, original: os.stat_result) -> None:
-    if _identity(os.fstat(source.fileno())) != _identity(original) or _identity(
-        _check_path(path)
-    ) != _identity(original):
+def _same_opened_file(path_info: os.stat_result, opened_info: os.stat_result) -> bool:
+    if not stat.S_ISREG(opened_info.st_mode):
+        return False
+    if os.name == "nt":
+        # CPython/NTFS can return different ctime through lstat and fstat.
+        # Compare cross-source file IDs and modification metadata, then
+        # monitor full path-to-path and descriptor-to-descriptor identities.
+        return (
+            path_info.st_ino != 0
+            and opened_info.st_ino != 0
+            and _identity(path_info)[:-1] == _identity(opened_info)[:-1]
+        )
+    return _identity(path_info) == _identity(opened_info)
+
+
+def _check_file(
+    path: Path,
+    source: BinaryIO,
+    original_path: os.stat_result,
+    original_opened: os.stat_result,
+) -> None:
+    if (
+        _identity(os.fstat(source.fileno())) != _identity(original_opened)
+        or _identity(_check_path(path)) != _identity(original_path)
+    ):
         raise OllamaImportError("El archivo GGUF cambió durante la importación.")
 
 
@@ -230,7 +251,10 @@ def import_gguf(
         flags |= getattr(os, "O_NONBLOCK", 0)
         fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as source:
-            _check_file(path, source, original)
+            opened = os.fstat(source.fileno())
+            if not _same_opened_file(original, opened):
+                raise OllamaImportError("El archivo GGUF cambió durante la importación.")
+            _check_file(path, source, original, opened)
             if source.read(4) != b"GGUF":
                 raise OllamaImportError("El archivo no tiene una cabecera GGUF válida.")
             check_cancelled()
@@ -245,7 +269,7 @@ def import_gguf(
                 "verify", _file_chunks(source, total, deadline, check_cancelled), total
             ):
                 sha.update(chunk)
-            _check_file(path, source, original)
+            _check_file(path, source, original, opened)
             notify("verify", total, total)
             check_cancelled()
             digest = "sha256:" + sha.hexdigest()
@@ -265,7 +289,7 @@ def import_gguf(
                 ):
                     recheck.update(chunk)
                     yield chunk
-                _check_file(path, source, original)
+                _check_file(path, source, original, opened)
                 if recheck.digest() != sha.digest():
                     raise OllamaImportError("El contenido GGUF cambió durante la importación.")
                 notify(phase, total, total)
@@ -292,7 +316,7 @@ def import_gguf(
             check_cancelled()
             # Recheck immediately before create: upload may have taken minutes.
             _require_new(model)
-            _check_file(path, source, original)
+            _check_file(path, source, original, opened)
     except OSError as exc:
         raise OllamaImportError(
             f"No se pudo leer el archivo GGUF local ({type(exc).__name__})."
