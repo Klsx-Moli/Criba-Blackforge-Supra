@@ -113,16 +113,15 @@ def test_shadow_only_acceptance_never_opens_blackforge(tmp_path, monkeypatch):
             }
         ]
     }
-    candidates = SimpleNamespace(
+    window = SimpleNamespace(invent_sheet=sheet, _live_workers=[], saved_ids=set())
+
+    def click_save():
+        window._live_workers.append(object())
+
+    window.candidates = SimpleNamespace(
         show_interpreter_entry=lambda _index: None,
         interpretation_output=SimpleNamespace(toPlainText=lambda: "fixture mechanism"),
-        save_idea=SimpleNamespace(click=lambda: None),
-    )
-    window = SimpleNamespace(
-        invent_sheet=sheet,
-        _live_workers=[],
-        candidates=candidates,
-        store=SimpleNamespace(list_sessions=lambda: [{"id": "fixture-only"}]),
+        save_idea=SimpleNamespace(click=click_save),
     )
     exits, failures = [], []
     probe = SimpleNamespace(
@@ -139,6 +138,12 @@ def test_shadow_only_acceptance_never_opens_blackforge(tmp_path, monkeypatch):
         finish=exits.append,
         fail=failures.append,
     )
+    InventionProbe.poll(probe)
+    assert probe.stage == "SHADOW_SAVE" and exits == []
+    InventionProbe.poll(probe)
+    assert exits == []  # Durability cannot be claimed while the save is in flight.
+    window.saved_ids.add("fixture-only")
+    window._live_workers.clear()
     InventionProbe.poll(probe)
     assert attempted == []
     assert failures == []

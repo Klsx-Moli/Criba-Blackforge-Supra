@@ -143,9 +143,17 @@ class InventionProbe(QObject):
                 mechanism = sheet["entries"][index]["mecanismo"]
                 if mechanism not in self.window.candidates.interpretation_output.toPlainText():
                     raise ValueError("Shadow did not render the provider's mechanism")
+                self.shadow_previous_saved_ids = set(self.window.saved_ids)
                 self.window.candidates.save_idea.click()
-                ident = self.window.store.list_sessions()[0]["id"]
-                self.remember("shadow", ident, sheet)
+                self.stage = "SHADOW_SAVE"
+            elif self.stage == "SHADOW_SAVE":
+                if self.window._live_workers:
+                    return
+                saved = self.window.saved_ids - self.shadow_previous_saved_ids
+                if len(saved) != 1:
+                    raise ValueError("Shadow did not acknowledge a new history row")
+                ident, = saved
+                self.remember("shadow", ident, self.window.invent_sheet)
                 self.snapshot("shadow-proposal", self.window)
                 if os.environ.get("CRIBA_ACCEPTANCE_SHADOW_ONLY") == "1":
                     (self.directory / "expected-sheets.json").write_text(

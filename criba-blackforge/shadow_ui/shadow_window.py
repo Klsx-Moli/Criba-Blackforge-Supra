@@ -1246,7 +1246,7 @@ class CandidatesWidget(QWidget):
         save_idea.setEnabled(False)
         bind_glyph(save_idea, "💾 ", "shadow.guardar_idea")
         self.save_idea = save_idea
-        save_idea.clicked.connect(lambda: actions.on_guardar(win))
+        save_idea.clicked.connect(lambda: actions.on_guardar(win, shadow_async=True))
         d_btn.addWidget(save_idea)
         interp_lay.addLayout(d_btn)
 
@@ -2044,6 +2044,9 @@ class ShadowWindow(QMainWindow):
         return getattr(ctx, name)
 
     def closeEvent(self, event: Any) -> None:
+        if self.__dict__.get("_cbs_archive_ticket") is not None:
+            event.ignore()
+            return
         super().closeEvent(event)
         if event.isAccepted() and self.__dict__.get("_ctx") is not None:
             actions.invalidate_model_catalog(self)

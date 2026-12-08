@@ -1301,9 +1301,112 @@ def _update_charts(win: Any, rows: list[dict[str, Any]]) -> None:
 # ---------------------------------------------------------------------------
 # S6 — GUARDADO COMPLETADO
 # ---------------------------------------------------------------------------
-def on_guardar(win: Any) -> None:
+def _confirm_save(win: Any, ident: str, *, invention: bool) -> None:
+    win.saved_ids.add(ident)
+    candidates = getattr(win, "candidates", None)
+    if candidates is not None:
+        candidates.save_idea.setEnabled(False)
+    win.nav["navRed"].set_state("done")
+    r = win.refs
+    r["stages"]["stageGuardar"].set_state("done")
+    if invention:
+        set_chip(r["ideaEstadoChip"], "Propuesta guardada", "guardada")
+        _activity(win, "success", "Propuesta y cruce completo guardados en el historial")
+        return
+    r["connectors"][3].set_lit(True)
+    r["stages"]["stageEvolucionar"].set_state("active")
+    set_chip(r["ideaEstadoChip"], "Sesión guardada", "guardada")
+    # Storage.save retains the entire packet, not an isolated rank-1 decision.
+    _activity(win, "success", f"Sesión completa guardada: {win.problem[:60]}")
+    win.nav["navRed"].setEnabled(False)
+    _suggest(win, None)
+
+
+def _dispatch_shadow_save(
+    win: Any, store: Any, query: str, original: dict[str, Any],
+    *, invention: bool, selected_index: int,
+) -> None:
+    from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout
+
+    class SavingDialog(QDialog):
+        def reject(self) -> None:
+            # Once dispatched, SQLite may already have committed. Escape/X cannot
+            # promise rollback or discard the acknowledgement of an in-flight write.
+            pass
+
+    try:
+        snapshot = deepcopy(original)
+    except Exception as exc:  # noqa: BLE001 — no operation was dispatched
+        on_operation_error(win, "navRed", "stageGuardar", str(exc))
+        return
+    handle = object()
+    dialog = SavingDialog(win)
+    dialog.setWindowTitle("Guardar en el historial")
+    dialog.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+    dialog.setWindowModality(Qt.WindowModality.WindowModal)
+    layout = QVBoxLayout(dialog)
+    label = QLabel("Guardando esta sesión en el historial…\n"
+                   "Puedes cerrar la ventana cuando termine el guardado.", dialog)
+    layout.addWidget(label)
+    win._cbs_archive_ticket = handle
+    dialog.show()
+
+    def persist() -> tuple[str | None, str | None]:
+        try:
+            if invention:
+                return store.save_invention(snapshot, selected_index=selected_index), None
+            return store.save(query, snapshot, {"gui": True, "screen": "innovacion"}), None
+        except sqlite3.IntegrityError:
+            return None, ("No se pudo añadir la sesión: el historial rechazó el registro. "
+                          "No se sobrescribió ningún archivo.")
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            if code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return None, ("El historial está ocupado. No se guardó la sesión. "
+                              "Espera a que termine el otro proceso y vuelve a intentarlo.")
+            return None, str(exc)
+
+    def complete(result: tuple[str | None, str | None]) -> None:
+        ident, message = result
+        win._cbs_archive_ticket = None
+        dialog.done(0)
+        dialog.deleteLater()
+        current = getattr(win, "invent_sheet", None) if invention else win.packet
+        owns_view = (win.problem == query and win.store is store and current is original
+                     and current == snapshot)
+        if ident is None:
+            detail = message or "No se guardó la sesión."
+            if owns_view:
+                on_operation_error(win, "navRed", "stageGuardar", detail)
+                win.errorBanner._operation_key = "shadowArchive"
+            else:
+                _activity(win, "error", f"No se guardó la sesión anterior: {detail}")
+        elif owns_view:
+            if getattr(win.errorBanner, "_operation_key", None) == "shadowArchive":
+                win.errorBanner._operation_key = None
+                win.errorBanner.hide()
+            _confirm_save(win, ident, invention=invention)
+        else:
+            # Defensive protection if the originating runtime view was replaced
+            # outside normal modal user interactions. A real commit remains true.
+            win.saved_ids.add(ident)
+            _activity(win, "success", "La sesión anterior se guardó en el historial.")
+
+    worker = Worker(persist)
+    _connect_view_result(
+        win, worker, lambda: getattr(win, "_cbs_archive_ticket", None) is handle,
+        complete, lambda message: complete((None, message.splitlines()[0])),
+    )
+    try:
+        _start_worker(win, worker, "archive")
+    except Exception as exc:  # noqa: BLE001 — no operation was dispatched
+        complete((None, str(exc)))
+
+
+def on_guardar(win: Any, *, shadow_async: bool = False) -> None:
     win.nav["navRed"].setChecked(False)
-    if getattr(win, "_cbs_view_work", None) is not None:
+    if (getattr(win, "_cbs_view_work", None) is not None
+            or getattr(win, "_cbs_archive_ticket", None) is not None):
         return
     _discard_enhancement(win)
     sheet = getattr(win, "invent_sheet", None)
@@ -1311,60 +1414,45 @@ def on_guardar(win: Any) -> None:
         if not isinstance(sheet, dict) or sheet.get("query") != win.problem:
             show_error(win, "Guardar", "La ficha no pertenece al problema activo.")
             return
-        candidates = getattr(win, "candidates", None)
-        selected_index = getattr(candidates, "interpretation_index", 0)
-        try:
-            ident = win.store.save_invention(sheet, selected_index=selected_index)
-        except Exception as exc:  # noqa: BLE001
-            on_operation_error(win, "navRed", "stageGuardar", str(exc))
+        selected_index = getattr(getattr(win, "candidates", None), "interpretation_index", 0)
+        if shadow_async:
+            _dispatch_shadow_save(
+                win, win.store, win.problem, sheet, invention=True, selected_index=selected_index,
+            )
             return
-        win.saved_ids.add(ident)
-        if candidates is not None:
-            candidates.save_idea.setEnabled(False)
-        win.nav["navRed"].set_state("done")
-        win.refs["stages"]["stageGuardar"].set_state("done")
-        set_chip(win.refs["ideaEstadoChip"], "Propuesta guardada", "guardada")
-        _activity(win, "success", "Propuesta y cruce completo guardados en el historial")
-        return
-    if not win.packet:
-        show_error(win, "Guardar", "No hay evaluación que guardar.")
-        return
-    if win.packet.get("original_query") != win.problem:
-        show_error(win, "Guardar", "El paquete no pertenece al problema activo.")
-        return
-    archive_state = _archived_criba_packet_state(win, win.packet)
-    if archive_state == "unchanged":
-        return  # The exact verified archival packet is already saved.
-    if archive_state == "conflict":
-        show_error(
-            win, "Guardar",
-            "La sesión histórica difiere del archivo cargado. Genera una sesión nueva; "
-            "no se sobrescribió el historial.",
-        )
-        return
-    r = win.refs
+    else:
+        if not win.packet:
+            show_error(win, "Guardar", "No hay evaluación que guardar.")
+            return
+        if win.packet.get("original_query") != win.problem:
+            show_error(win, "Guardar", "El paquete no pertenece al problema activo.")
+            return
+        archive_state = _archived_criba_packet_state(win, win.packet)
+        if archive_state == "unchanged":
+            return  # The exact verified archival packet is already saved.
+        if archive_state == "conflict":
+            show_error(
+                win, "Guardar",
+                "La sesión histórica difiere del archivo cargado. Genera una sesión nueva; "
+                "no se sobrescribió el historial.",
+            )
+            return
+        if shadow_async:
+            _dispatch_shadow_save(
+                win, win.store, win.problem, win.packet, invention=False, selected_index=0,
+            )
+            return
     try:
-        ident = win.store.save(
-            win.packet["original_query"],
-            win.packet,
-            {"gui": True, "screen": "innovacion"},
-        )
+        if sheet is not None:
+            ident = win.store.save_invention(sheet, selected_index=selected_index)
+        else:
+            ident = win.store.save(
+                win.packet["original_query"], win.packet, {"gui": True, "screen": "innovacion"},
+            )
     except Exception as exc:  # noqa: BLE001
         on_operation_error(win, "navRed", "stageGuardar", str(exc))
         return
-    win.saved_ids.add(ident)
-    candidates = getattr(win, "candidates", None)
-    if candidates is not None:
-        candidates.save_idea.setEnabled(False)
-    win.nav["navRed"].set_state("done")
-    r["stages"]["stageGuardar"].set_state("done")
-    r["connectors"][3].set_lit(True)
-    r["stages"]["stageEvolucionar"].set_state("active")
-    set_chip(r["ideaEstadoChip"], "Sesión guardada", "guardada")
-    # Storage.save retains the entire packet, not an isolated rank-1 decision.
-    _activity(win, "success", f"Sesión completa guardada: {win.problem[:60]}")
-    win.nav["navRed"].setEnabled(False)  # OFF† hasta cambiar selección
-    _suggest(win, None)
+    _confirm_save(win, ident, invention=sheet is not None)
 
 
 # ---------------------------------------------------------------------------

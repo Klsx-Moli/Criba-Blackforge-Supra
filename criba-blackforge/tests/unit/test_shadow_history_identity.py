@@ -8,6 +8,8 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
 
 import pytest
 
@@ -73,6 +75,12 @@ def define(qtbot, win, text, *, cancel=False):
         qtbot.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
 
     with_modal(qtbot, win.topcards.btn_nueva, "Nueva idea — Problema base", act)
+
+
+def save(qtbot, win):
+    click(qtbot, win.candidates.save_idea)
+    qtbot.waitUntil(lambda: getattr(win, "_cbs_archive_ticket", None) is None)
+    assert not win.errorBanner.isVisibleTo(win)
 
 
 def load(qtbot, win, *, id_=None, empty=False, reject=False):
@@ -183,7 +191,7 @@ def test_actual_modal_generate_evaluate_save_restart_read_a_b_and_other_db(
     pa = build(qtbot, win)
     assert pa["original_query"] == a
     assert win.candidates.view.currentIndex().isValid()
-    click(qtbot, win.candidates.save_idea)
+    save(qtbot, win)
     define(qtbot, win, "", cancel=True)
     assert win.problem == a and win.packet is pa
 
@@ -195,7 +203,7 @@ def test_actual_modal_generate_evaluate_save_restart_read_a_b_and_other_db(
     assert not win.candidates.supra_output.toPlainText()
     pb = build(qtbot, win)
     assert pb["original_query"] == b and pb["activation_id"] != pa["activation_id"]
-    click(qtbot, win.candidates.save_idea)
+    save(qtbot, win)
     win.close()
     records = store_read(db)
     assert len(records) == 2
@@ -230,7 +238,7 @@ def test_corrupt_sqlite_packet_does_not_replace_current_candidate(qtbot, tmp_pat
     win = window(qtbot, db)
     define(qtbot, win, "Archive cajas de embalaje reutilizable")
     saved = build(qtbot, win)
-    click(qtbot, win.candidates.save_idea)
+    save(qtbot, win)
 
     define(qtbot, win, "Actual organizar turnos de una biblioteca escolar")
     active = build(qtbot, win)
@@ -252,7 +260,7 @@ def test_different_valid_cri_packet_in_archived_row_does_not_replace_active_wind
     win = window(qtbot, db)
     define(qtbot, win, "Archive cajas de embalaje reutilizable")
     saved = build(qtbot, win)
-    click(qtbot, win.candidates.save_idea)
+    save(qtbot, win)
 
     define(qtbot, win, "Distinto organizar turnos de una biblioteca escolar")
     other = build(qtbot, win)
@@ -277,7 +285,7 @@ def test_altered_view_of_verified_archive_is_conflict_not_noop_or_overwrite(
     win = window(qtbot, db)
     define(qtbot, win, "Archive cajas de embalaje reutilizable")
     saved = build(qtbot, win)
-    click(qtbot, win.candidates.save_idea)
+    save(qtbot, win)
     load(qtbot, win, id_=saved["activation_id"])
     before = store_read(db)
     assert not win.candidates.save_idea.isEnabled()
@@ -316,3 +324,135 @@ def test_archive_row_identity_invariants(change):
     assert verify_criba_history(row) == (row["id"], criba_history_fingerprint(packet))
     with pytest.raises(ValueError, match="Identidad"):
         verify_criba_history(row | change)
+
+
+def test_guardar_keeps_qt_responsive_without_ack_under_writer_lock(qtbot, tmp_path, isolated_env):
+    db = tmp_path / "blocked-writer.sqlite3"
+    win = window(qtbot, db)
+    define(qtbot, win, "Organizar la entrega de libros usados para la biblioteca escolar")
+    packet = build(qtbot, win)
+    ready = Event()
+    release = Event()
+
+    def hold_database():
+        with sqlite3.connect(db, timeout=1) as con:
+            con.execute("BEGIN IMMEDIATE")
+            ready.set()
+            release.wait(1.5)  # Bounded even if Guardar is still synchronous.
+            con.rollback()
+
+    writer = Thread(target=hold_database)
+    writer.start()
+    try:
+        assert ready.wait(2)
+        fired = []
+        start = monotonic()
+        QTimer.singleShot(40, lambda: fired.append(monotonic() - start))
+        click(qtbot, win.candidates.save_idea)
+        elapsed = monotonic() - start
+        assert elapsed < 0.6
+        qtbot.waitUntil(lambda: bool(fired), timeout=600)
+        assert fired[0] < 0.6
+        print(f"Guardar returned in {elapsed:.3f}s; timer ran after {fired[0]:.3f}s under lock")
+        assert store_read(db) == []
+        assert packet["activation_id"] not in win.saved_ids
+        progress = QApplication.activeModalWidget()
+        assert isinstance(progress, QDialog)
+        assert progress.windowTitle() == "Guardar en el historial"
+        qtbot.keyClick(progress, Qt.Key.Key_Escape)
+        assert progress.isVisible()
+        actions.on_guardar(win, shadow_async=True)  # A manually queued repeat is a no-op.
+        assert len(win._live_workers) == 1
+        assert not win.close(), "Closing a window cannot silently abandon an acknowledged save"
+        assert win.isVisible() and win.packet is packet
+    finally:
+        release.set()
+        writer.join(3)
+    qtbot.waitUntil(lambda: packet["activation_id"] in win.saved_ids)
+    assert [row[0] for row in store_read(db)] == [packet["activation_id"]]
+    assert win.close()
+
+
+def test_async_guardar_conflict_preserves_concurrent_original(qtbot, tmp_path, isolated_env):
+    db = tmp_path / "conflicting-writer.sqlite3"
+    win = window(qtbot, db)
+    define(qtbot, win, "Aprovechar libros escolares donados sin saturar la biblioteca")
+    packet = build(qtbot, win)
+    # A parallel writer can claim the same active ID before the UI submits its copy.
+    win.store.save(win.problem, packet, {"fixture": "other writer"})
+    before = store_read(db)
+    packet["metrics"]["divergence"] = 727
+
+    click(qtbot, win.candidates.save_idea)
+    qtbot.waitUntil(lambda: getattr(win, "_cbs_archive_ticket", None) is None)
+    assert win.errorBanner.isVisibleTo(win)
+    assert "No se sobrescribió" in win.errorBannerText.text()
+    assert packet["activation_id"] not in win.saved_ids
+    assert win.packet is packet and win.candidates.save_idea.isEnabled()
+    assert store_read(db) == before
+    assert win.close()
+
+
+def test_async_guardar_owns_snapshot_not_later_state(qtbot, tmp_path, isolated_env):
+    db = tmp_path / "snapshot.sqlite3"
+    win = window(qtbot, db)
+    define(qtbot, win, "Preparar biblioteca escolar para intercambio festivo de libros")
+    packet = build(qtbot, win)
+    original = json.loads(json.dumps(packet))
+
+    with sqlite3.connect(db) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        click(qtbot, win.candidates.save_idea)
+        # Fault injection: programmatic replacement despite window modality.
+        packet["metrics"]["divergence"] = 727
+        actions._apply_new_problem(win, "Nueva sesión iniciada por una integración")
+        assert packet["activation_id"] not in win.saved_ids
+        holder.rollback()
+    qtbot.waitUntil(lambda: packet["activation_id"] in win.saved_ids)
+    assert win.packet is None and win.problem == "Nueva sesión iniciada por una integración"
+    assert not win.candidates.save_idea.isEnabled()
+    rows = store_read(db)
+    assert len(rows) == 1 and json.loads(rows[0][3]) == original
+    assert win.close()
+
+
+def test_async_guardar_busy_timeout_allows_one_explicit_retry(
+    qtbot, tmp_path, isolated_env, monkeypatch
+):
+    db = tmp_path / "lock-timeout.sqlite3"
+    win = window(qtbot, db)
+    define(qtbot, win, "Cuidar un catalogo bilingue de libros escolares")
+    packet = build(qtbot, win)
+    # The test accelerates only this test database, not production's 30-second budget.
+    raw = win.store._connect_raw
+    real_budget = os.environ.get("CBS_TEST_FULL_SQLITE_TIMEOUT") == "1"
+    if not real_budget:
+        def short_budget():
+            connection = raw()
+            connection.execute("PRAGMA busy_timeout = 150")
+            return connection
+        monkeypatch.setattr(win.store, "_connect_raw", short_budget)
+
+    render_time = []
+    with sqlite3.connect(db) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        start = monotonic()
+        QTimer.singleShot(40, lambda: render_time.append(monotonic() - start))
+        click(qtbot, win.candidates.save_idea)
+        qtbot.waitUntil(
+            lambda: getattr(win, "_cbs_archive_ticket", None) is None,
+            timeout=35_000 if real_budget else 2_500,
+        )
+        assert render_time and render_time[0] < 0.6
+        print(f"busy indication {monotonic() - start:.3f}s; timer {render_time[0]:.3f}s")
+        assert win.errorBanner.isVisibleTo(win)
+        assert "historial está ocupado" in win.errorBannerText.text()
+        assert win.candidates.save_idea.isEnabled()
+        assert store_read(db) == []
+        holder.rollback()
+
+    click(qtbot, win.candidates.save_idea)
+    qtbot.waitUntil(lambda: packet["activation_id"] in win.saved_ids)
+    assert [row[0] for row in store_read(db)] == [packet["activation_id"]]
+    assert not win.errorBanner.isVisibleTo(win)
+    assert win.close()

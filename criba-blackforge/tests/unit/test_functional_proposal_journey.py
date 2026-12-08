@@ -449,7 +449,7 @@ def test_saved_proposal_survives_a_fresh_python_process(tmp_path, sheet):
     assert recovered["status"] == "PROPUESTA"
 
 
-def test_shadow_save_and_reopen_from_real_history(qapp, tmp_path, sheet):
+def test_shadow_save_and_reopen_from_real_history(qapp, qtbot, tmp_path, sheet):
     database = str(tmp_path / "history.sqlite3")
     first = ShadowWindow(database=database)
     try:
@@ -458,6 +458,7 @@ def test_shadow_save_and_reopen_from_real_history(qapp, tmp_path, sheet):
         assert first.packet is None, "a proposal is not a deterministic evaluation"
         assert first.candidates.save_idea.isEnabled()
         first.candidates.save_idea.click()
+        qtbot.waitUntil(lambda: bool(first.saved_ids))
         saved = first.store.list_sessions()
         assert len(saved) == 1
         assert first.store.get(saved[0]["id"])["packet"]["sheet"] == sheet
