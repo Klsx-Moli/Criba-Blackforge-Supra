@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -32,6 +32,11 @@ from .model_config import ModelProfile, ModelSettings, load_model_settings
 MAX_SEMANTIC_CANDIDATES = 12
 SEMANTIC_BATCH_SIZE = MAX_SEMANTIC_CANDIDATES
 _MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024
+_CONTEXT_REJECTED = re.compile(
+    r"request \(([0-9]{1,9}) tokens\) exceeds the available context size "
+    r"\(([0-9]{1,9}) tokens\)(?:, try increasing it)?",
+    re.IGNORECASE,
+)
 _SEMANTIC_TEXT_LIMITS = {
     "candidate_id": 120,
     "title": 120,
@@ -43,6 +48,41 @@ _SEMANTIC_TEXT_LIMITS = {
 
 class ModelRuntimeError(RuntimeError):
     """Raised when a configured local model cannot produce a valid response."""
+
+
+class LocalContextLimitError(ModelRuntimeError):
+    """A structured llama.cpp error reported a prompt exceeding its context."""
+
+    def __init__(self, *, requested: int, available: int) -> None:
+        self.requested = requested
+        self.available = available
+        super().__init__(
+            f"El modelo necesita {requested} tokens de entrada y llama.cpp dispone de "
+            f"{available}. Amplía Contexto en Modelos IA y reinicia el servidor si ya "
+            "estaba abierto. Las ideas deterministas se conservan."
+        )
+
+
+def _local_context_error(code: int, path: str, detail: str) -> LocalContextLimitError | None:
+    if code != 400 or path != "/v1/chat/completions":
+        return None
+    try:
+        envelope = json.loads(detail)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    error = envelope.get("error")
+    if not isinstance(error, dict) or error.get("type") != "exceed_context_size_error":
+        return None
+    message = error.get("message")
+    match = _CONTEXT_REJECTED.fullmatch(message) if isinstance(message, str) else None
+    if match is None:
+        return None
+    requested, available = map(int, match.groups())
+    if not 0 < available < requested:
+        return None
+    return LocalContextLimitError(requested=requested, available=available)
 
 
 class SemanticIdea(BaseModel):
@@ -199,6 +239,9 @@ def _http_json(
             detail = ""
         finally:
             exc.close()
+        context_error = _local_context_error(exc.code, parsed.path, detail)
+        if context_error is not None:
+            raise context_error from exc
         suffix = f": {detail[:500]}" if detail else ""
         raise ModelRuntimeError(
             f"El runtime local rechazó {url} (HTTP {exc.code}){suffix}"
@@ -737,6 +780,7 @@ def _synthesize(
     *,
     product: str,
     start_index: int = 1,
+    perform_review: bool = True,
 ) -> SemanticBatch:
     ensure_profile_available(profile)
     prompt, expected_ids = build_semantic_prompt(
@@ -755,7 +799,7 @@ def _synthesize(
     first = _validated_semantic_response(
         _generate_once(profile, system, prompt), expected_ids
     )
-    if profile.reasoning != "deep":
+    if profile.reasoning != "deep" or not perform_review:
         return first
 
     review = {
@@ -814,7 +858,6 @@ def enhance_ideas_with_model(
         }
     selected = originals[:MAX_SEMANTIC_CANDIDATES]
     try:
-        import time
         deadline = time.monotonic() + 30.0
         semantic_ideas: list[SemanticIdea] = []
         chunk_errors: list[str] = []
@@ -832,6 +875,31 @@ def enhance_ideas_with_model(
                     start_index=offset + 1,
                 )
                 semantic_ideas.extend(batch.ideas)
+            except LocalContextLimitError as exc:
+                chunk_errors.append(str(exc))
+                # An explicit rejection means no completion was produced. Retry
+                # only once, on a smaller sample, and keep the original ranking.
+                if (
+                    profile.backend != "llama_cpp"
+                    or len(chunk) < 2
+                    or exc.available < 768
+                    or time.monotonic() > deadline
+                ):
+                    break
+                smaller = chunk[:min(2, len(chunk) // 2)]
+                snapshot = replace(
+                    profile,
+                    max_output_tokens=min(profile.max_output_tokens, exc.available // 3),
+                )
+                try:
+                    retry = _synthesize(
+                        query, smaller, snapshot, product=product, start_index=offset + 1,
+                        perform_review=False,
+                    )
+                    semantic_ideas.extend(retry.ideas)
+                except ModelRuntimeError as retry_error:
+                    chunk_errors.append(f"Muestra reducida: {retry_error}")
+                break
             except ModelRuntimeError as exc:
                 chunk_errors.append(f"lote {offset // SEMANTIC_BATCH_SIZE + 1}: {exc}")
         if not semantic_ideas:
