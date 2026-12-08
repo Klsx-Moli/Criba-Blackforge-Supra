@@ -140,6 +140,32 @@ def show_blackforge_history(win: Any, packet: dict[str, Any]) -> None:
     dlg.exec()
 
 
+def criba_history_fingerprint(packet: dict[str, Any]) -> str:
+    """Fingerprint an immutable archived packet, not its mutable view state."""
+    canonical = json.dumps(packet, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_criba_history(session: dict[str, Any]) -> tuple[str, str]:
+    """Bind the deterministic document to its SQLite row before activating it."""
+    packet = session["packet"]
+    ident, query = packet.get("activation_id"), packet.get("original_query")
+    current = packet.get("selected_current")
+    if (
+        not isinstance(ident, str) or not ident.strip()
+        or ident != session.get("id")
+        or not isinstance(query, str) or not query.strip()
+        or query != session.get("query")
+        or hashlib.sha256(query.encode("utf-8")).hexdigest() != session.get("query_hash")
+        or not isinstance(current, dict)
+        or not isinstance(current.get("id"), str) or not current["id"].strip()
+        or current["id"] != session.get("current_id")
+    ):
+        raise ValueError("Identidad del paquete CRIBA contradictoria con la sesión archivada.")
+    return ident, criba_history_fingerprint(packet)
+
+
 def show_history(win: Any) -> dict[str, Any] | None:
     """S7: diálogo modal 80% con sesiones; devuelve sesión a cargar o None."""
     sessions = win.store.list_sessions(50)
@@ -188,19 +214,24 @@ def show_history(win: Any) -> dict[str, Any] | None:
                     isinstance(config, dict)
                     and config.get("kind") == "invention_sheet"
                 ) or packet.get("kind") == "invention_sheet"
+                verified_criba = None
                 if archival:
                     from ..invention_lineage import verify_archived_invention
 
                     verify_archived_invention(session)
                 elif is_blackforge_history(packet) or session.get("current_id") == "blackforge":
                     verify_blackforge_history(session)
-            except (TypeError, ValueError, OSError, sqlite3.Error) as exc:
+                else:
+                    verified_criba = verify_criba_history(session)
+            except (TypeError, ValueError, OSError, RecursionError, sqlite3.Error) as exc:
                 QMessageBox.warning(
                     dlg, "Historial no verificable",
                     f"No se puede activar esta sesión: {exc}",
                 )
                 return
-            result["packet"] = session["packet"]
+            result["packet"] = packet
+            if verified_criba is not None:
+                result["verified_criba_archive"] = verified_criba
             dlg.accept()
 
         load_btn.clicked.connect(_load)

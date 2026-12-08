@@ -391,6 +391,7 @@ def _apply_new_problem(win: Any, problem: str) -> None:
     context = getattr(win, "_ctx", None)
     if context is not None:
         context.selected_candidate_id = None
+    win._verified_criba_archive = None
     win.problem = problem
     win.packet = None
     win.invent_sheet = None
@@ -1162,6 +1163,20 @@ def _build_ranking_rows(packet: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _archived_criba_packet_state(win: Any, packet: dict[str, Any]) -> str | None:
+    verified = getattr(win, "_verified_criba_archive", None)
+    if verified is None or packet.get("activation_id") != verified[0]:
+        return None
+    from .dialogs import criba_history_fingerprint
+
+    try:
+        if criba_history_fingerprint(packet) == verified[1]:
+            return "unchanged"
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return "conflict"
+
+
 def _on_evaluated(win: Any, rows: list[dict[str, Any]]) -> None:
     r = win.refs
     packet = win.packet
@@ -1171,8 +1186,9 @@ def _on_evaluated(win: Any, rows: list[dict[str, Any]]) -> None:
     r["stages"]["stageGuardar"].set_state("active")
     r["rankingModel"].set_rows(rows)
     candidates = getattr(win, "candidates", None)
+    archive_state = _archived_criba_packet_state(win, packet)
     if candidates is not None:
-        candidates.save_idea.setEnabled(bool(rows))
+        candidates.save_idea.setEnabled(bool(rows) and archive_state != "unchanged")
     r["rankingEmpty"].hide()
     r["rankingTable"].show()
     r["rankingTabs"].setCurrentIndex(0)
@@ -1224,7 +1240,14 @@ def _on_evaluated(win: Any, rows: list[dict[str, Any]]) -> None:
             "navSupra": True,
         },
     )
-    _suggest(win, "navRed")
+    if archive_state == "unchanged":
+        r["stages"]["stageGuardar"].set_state("done")
+        r["connectors"][3].set_lit(True)
+        r["stages"]["stageEvolucionar"].set_state("active")
+        set_chip(r["ideaEstadoChip"], "Sesión guardada", "guardada")
+        _suggest(win, None)
+    else:
+        _suggest(win, "navRed")
 
 
 def _update_charts(win: Any, rows: list[dict[str, Any]]) -> None:
@@ -1308,6 +1331,16 @@ def on_guardar(win: Any) -> None:
         return
     if win.packet.get("original_query") != win.problem:
         show_error(win, "Guardar", "El paquete no pertenece al problema activo.")
+        return
+    archive_state = _archived_criba_packet_state(win, win.packet)
+    if archive_state == "unchanged":
+        return  # The exact verified archival packet is already saved.
+    if archive_state == "conflict":
+        show_error(
+            win, "Guardar",
+            "La sesión histórica difiere del archivo cargado. Genera una sesión nueva; "
+            "no se sobrescribió el historial.",
+        )
         return
     r = win.refs
     try:
@@ -1424,7 +1457,11 @@ def on_historial(win: Any) -> None:
         except (KeyError, TypeError, ValueError):
             show_error(win, "Historial", "No se pudo restaurar este paquete.")
             return
+        archive = loaded.get("verified_criba_archive")
         _apply_new_problem(win, problem)
+        if isinstance(archive, tuple) and len(archive) == 2 and archive[0] == activation:
+            win._verified_criba_archive = archive
+            win.saved_ids.add(activation)
         win.packet = packet
         r = win.refs
         r["stages"]["stageProblema"].set_state("done")
