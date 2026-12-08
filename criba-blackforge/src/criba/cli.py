@@ -699,10 +699,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             packet = {"original_query": args.query, "mode": "criba"}
             hybrid_result = run_hybrid(
-                packet, enhance_semantics=getattr(args, "enhance_semantics", False)
+                packet,
+                storage=Storage(args.database),
+                enhance_semantics=args.enhance_semantics,
+                reasoning=args.reasoning,
             )
-            print(json.dumps(hybrid_result.model_dump(), ensure_ascii=False, indent=2))
-            return 0
+            print(json.dumps(hybrid_result.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return 3 if hybrid_result.error else 0
     except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

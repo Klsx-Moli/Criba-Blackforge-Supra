@@ -17,6 +17,7 @@ import json
 import time
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,6 +33,7 @@ from .ensemble import EnsembleSynthesis, run_ensemble
 from .latency import GenerationBudget
 from .logging import EventCategory, LogEmitter, LogProfile
 from .metrics import GenerationMetrics, MetricsCollector, ProcessMetrics, ResultMetrics
+from .model_config import ReasoningLevel
 from .storage import Storage
 
 # ---------------------------------------------------------------------------
@@ -76,11 +78,13 @@ class HybridOrchestrator:
         enable_logging: bool = True,
         enable_metrics: bool = True,
         budget: GenerationBudget | None = None,
+        reasoning: ReasoningLevel | None = None,
     ) -> None:
         self.storage = storage or Storage()
         self.enable_logging = enable_logging
         self.enable_metrics = enable_metrics
         self.budget = budget or GenerationBudget()
+        self.reasoning = reasoning
         self._log_emitter: LogEmitter | None = None
         self._metrics = MetricsCollector()
 
@@ -268,8 +272,9 @@ class HybridOrchestrator:
             )
 
             # Ensure the model server is running before generating
+            if self.reasoning is not None:
+                profile = replace(profile, reasoning=self.reasoning)
             ensure_profile_available(profile, start=True)
-            profile.reasoning = "balanced"
             system = (
                 "Eres la capa de síntesis evolutiva de CRIBA/BLACKFORGE. "
                 "El motor determinista decide métodos, seguridad y puntuaciones; "
