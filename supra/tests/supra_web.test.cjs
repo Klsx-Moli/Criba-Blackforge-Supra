@@ -256,3 +256,20 @@ test('completed historical workflow does not claim an unsupported restricted pas
     assert.equal(env.eval("window.causalCanvasInstance.nodes[3].status"), 'STANDBY');
     assert.equal(env.eval("window.causalCanvasInstance.nodes[3].sub"), 'Not verified');
 });
+
+test('unverified durable copies remain readable but cannot be exported from the web view', async () => {
+    for (const artifact of ['UNVERIFIABLE', 'MISSING', 'DIVERGES_FROM_CACHE']) {
+        // Provide the real non-strict read's cache verdict and a valid project identity.
+        const bad = harness(url => url.includes('/export/') ? response('Unexpected export',500) :
+            response({...posture('project-a'), status_source:'LIVE_CACHE',
+                persisted_artifact_status:artifact}));
+        await bad.eval("loadProjectById('project-a')");
+        assert.equal(bad.byId('export-bar').style.display, 'none');
+        assert.match(bad.byId('output-container').innerHTML, new RegExp(artifact));
+        assert.match(bad.byId('supra-operation-notice').textContent, /export.*unavailable/i);
+        await bad.eval('handleExportDossier()');
+        await bad.eval('handleExportHtmlDossier()');
+        assert.equal(bad.calls.filter(([url]) => url.includes('/export/')).length, 0);
+        assert.equal(bad.downloads.length, 0);
+    }
+});

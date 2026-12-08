@@ -3,11 +3,14 @@
  */
 
 let currentProjectId = null;
+let currentProjectExportable = false;
 let viewEpoch = 0;
 let listEpoch = 0;
 let postPending = false;
 let exportEpoch = null;
 const unconfirmedIntents = new Set();
+
+const UNEXPORTABLE_ARTIFACTS = new Set(['MISSING', 'UNVERIFIABLE', 'DIVERGES_FROM_CACHE']);
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PROJECT_STAGES = new Set([
@@ -98,6 +101,7 @@ function markCurrentProject() {
 
 function beginView(stage, message) {
     currentProjectId = null;
+    currentProjectExportable = false;
     markCurrentProject();
     showExport(false);
     setUIState(stage, stage);
@@ -120,7 +124,13 @@ function showProject(data, expectedId, updateObjective) {
     renderProjectPosture(posture, data);
     currentProjectId = posture.project_id;
     if (updateObjective) document.getElementById('objective-input').value = posture.objective;
-    showExport(true);
+    // A cached view is still useful, but the strict export endpoint cannot
+    // export a durable copy already known to be invalid or absent.
+    currentProjectExportable = !UNEXPORTABLE_ARTIFACTS.has(data.persisted_artifact_status);
+    showExport(currentProjectExportable);
+    if (!currentProjectExportable) {
+        setNotice('Export unavailable: the durable copy could not be verified.', true);
+    }
     markCurrentProject();
 }
 
@@ -362,7 +372,7 @@ async function handleExportHtmlDossier() {
 async function exportCurrentProject(format) {
     const id = currentProjectId;
     const epoch = viewEpoch;
-    if (!validProjectId(id) || exportEpoch === epoch) return;
+    if (!validProjectId(id) || !currentProjectExportable || exportEpoch === epoch) return;
     exportEpoch = epoch;
     try {
         const kind = format === 'html' ? 'html/' : '';
