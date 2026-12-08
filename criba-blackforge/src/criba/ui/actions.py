@@ -1973,7 +1973,7 @@ def on_modelos(win: Any) -> None:
     if open_model_settings(win):
         win.footerSegs["fsModelo"].set_value(f"CRIBA {ENGINE_VERSION} · {active_model_label()}")
         _refresh_interpreter_selector(win)
-        _activity(win, "cyan", f"Modelo activo: {active_model_label()}")
+        _activity(win, "cyan", _t("model.local.settings_saved"))
 
 
 def _hermes_run_env_snapshot() -> tuple[str | None, ...]:
@@ -2096,11 +2096,14 @@ def _refresh_interpreter_selector(win: Any) -> None:
             )
             break
     cards = getattr(win, "topcards", None)
-    if cards is not None:
+    # Saving a local profile cannot change a different source's status: a
+    # read-only catalog entry, a pending catalog request or a failed Hermes
+    # probe must not look like an interpreter that can generate.
+    if cards is not None and selector.currentData() == BACKEND_LOCAL:
         cards.interpreter_status.setText(
-            "Sin modelo activo · elige Hermes, OpenCode, Ollama o GGUF"
-            if selector.currentData() is None
-            else f"Seleccionado · {selector.currentText()} · disponibilidad al generar"
+            _t("model.local.configured").format(model=selector.currentText())
+            if settings.enabled and settings.active_profile() is not None
+            else _t("model.local.not_configured")
         )
     refresh = getattr(win, "refresh_model_state", None)
     if callable(refresh):
@@ -2574,7 +2577,7 @@ def _on_interpreter_changed(win: Any, index: int) -> None:
     _activity(win, "cyan", f"Intérprete seleccionado para el siguiente run: {label}")
     if cards is not None:
         cards.interpreter_status.setText(
-            "Sin intérprete activo · elige un proveedor y un modelo."
+            _t("shadow.interpreter.status")
             if data is None else
             f"Seleccionado · {label} · disponibilidad al generar; no acreditado"
         )

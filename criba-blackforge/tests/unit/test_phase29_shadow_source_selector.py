@@ -1315,3 +1315,51 @@ def test_empty_openrouter_never_shows_a_paid_catalog_button(win, monkeypatch):
     assert dialog.findChild(QPushButton, "sourceHelpFull") is None
     dialog.findChild(QPushButton, "sourceHelpRetry").click()
     assert len(workers) == 2 and selector.currentData() == "source:openrouter"
+
+
+@pytest.mark.parametrize("provider", ["opencode", "openrouter"])
+def test_saving_local_profile_keeps_catalog_read_only_in_generation(win, app, monkeypatch, provider):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QPushButton
+
+    from criba.ui.model_settings_dialog import ModelSettingsDialog
+
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("Saving a local profile must not start a provider or catalog")
+
+    monkeypatch.setattr(actions, "_start_worker", unexpected_worker)
+    selector = win.interpreter_selector
+    choice = (f"{provider}_catalog", "fixture/model:free")
+    selector.addItem("Free fixture", choice)
+    selector.setCurrentIndex(selector.count() - 1)
+    before = win.topcards.interpreter_status.text()
+    assert "NO EJECUTABLE" in before
+
+    saved = []
+    timer = QTimer()
+    def save_visible_dialog():
+        dialog = app.activeModalWidget()
+        if isinstance(dialog, ModelSettingsDialog):
+            timer.stop()
+            dialog.name_edit.setText("Perfil de prueba")
+            dialog.findChild(QPushButton, "primaryModelButton").click()
+            saved.append(True)
+
+    timer.timeout.connect(save_visible_dialog)
+    timer.start(10)
+    emergency = QTimer()
+    emergency.setSingleShot(True)
+    emergency.timeout.connect(lambda: app.activeModalWidget().reject()
+                              if app.activeModalWidget() is not None else None)
+    emergency.start(1500)
+    try:
+        win.sidebar.buttons["navModelos"].click()
+    finally:
+        timer.stop()
+        emergency.stop()
+
+    assert saved
+    assert load_model_settings().active_profile().name == "Perfil de prueba"
+    assert selector.currentData() == choice
+    assert win.topcards.interpreter_status.text() == before
+    assert "Cargar modelo" in win.header.model_btn.text()
