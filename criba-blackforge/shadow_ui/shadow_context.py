@@ -64,8 +64,9 @@ def _set_score_display(label: Any, value: Any) -> None:
     El contrato canónico escribe "—" cuando no hay evaluación; en la composición
     shadow eso se muestra como "No evaluado" (nunca 0 ni un valor inventado).
     """
-    text = str(value or "").strip()
-    label.setText(_t("shadow.no_evaluado") if text in ("", "—", "-") else text)
+    text = "" if value is None else str(value).strip()
+    absent = text.casefold() in ("", "—", "-", "sin evaluar")
+    label.setText(_t("shadow.no_evaluado") if absent else text)
 
 # Cabeceras de columna de la composición CRIBA_UI_FINAL (la tabla del shadow).
 # RankingModel.canonical COLUMNS queda intacto; sólo se traduce la cabecera.
@@ -156,7 +157,7 @@ class _ValueSink:
 class _ScoreSink:
     """Equivalente mínimo del scoreGauge antiguo (sin gauge en la composición)."""
 
-    def __init__(self, on_score: Callable[[float], None] | None = None) -> None:
+    def __init__(self, on_score: Callable[[float | None], None] | None = None) -> None:
         self.score: float | None = None
         self.percentile: str | None = None
         self._on_score = on_score
@@ -167,9 +168,9 @@ class _ScoreSink:
     def hide(self) -> None:
         pass
 
-    def set_score(self, value: float, animate: bool = True) -> None:
+    def set_score(self, value: float | None, animate: bool = True) -> None:
         del animate
-        self.score = float(value)
+        self.score = None if value is None else float(value)
         if self._on_score is not None:
             self._on_score(self.score)
 
@@ -288,7 +289,7 @@ class ShadowActionContext:
             "ideaEstadoChip": cand.detail_chip,
             # score real de la tarjeta "Evaluación interna"
             "scoreGauge": _ScoreSink(
-                on_score=lambda v: tc.score_val.setText(f"{v:.2f}")),
+                on_score=lambda v: _set_score_display(tc.score_val, None if v is None else f"{v:.2f}")),
             "mOperadores": _ValueSink(),
             "mIdeas": _ValueSink(
                 on_value=lambda v: _set_candidate_count(tc.cand_label, v)),

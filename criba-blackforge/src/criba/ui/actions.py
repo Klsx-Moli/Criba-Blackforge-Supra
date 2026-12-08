@@ -413,7 +413,7 @@ def _apply_new_problem(win: Any, problem: str) -> None:
     r["ideaSummary"].setText("Problema base capturado. Genera ideas con los 16 operadores.")
     set_chip(r["ideaEstadoChip"], "Sin evaluar", "exploracion")
     r["scoreGauge"].show()
-    r["scoreGauge"].set_score(0.0, animate=False)
+    r["scoreGauge"].set_score(None, animate=False)
     r["scoreGauge"].set_percentile("Pendiente")
     r["mOperadores"].set_value("0/16")
     r["mIdeas"].set_value("0")
@@ -1202,12 +1202,17 @@ def _on_evaluated(win: Any, rows: list[dict[str, Any]]) -> None:
         if best["value_score"] is None:
             r["scoreGauge"].set_score(None)
             r["mBestScore"].set_value("sin evaluar")
+            r["scoreGauge"].set_percentile("Sin evaluar")
         else:
             r["scoreGauge"].set_score(best["value_score"])
             r["mBestScore"].set_value(f"{best['value_score']:.2f}")
-        pct = max(1, round(100 / max(1, len(rows))))
-        r["scoreGauge"].set_percentile(f"Alto impacto · Top {pct}% del set")
+            pct = max(1, round(100 / max(1, len(rows))))
+            r["scoreGauge"].set_percentile(f"Alto impacto · Top {pct}% del set")
         r["rankingTable"].selectRow(0)
+    else:
+        r["scoreGauge"].set_score(None)
+        r["scoreGauge"].set_percentile("Sin evaluar")
+        r["mBestScore"].set_value("sin evaluar")
     conv_global = packet["metrics"].get("divergence", 0)
     r["mConvergencia"].set_value(f"{conv_global}%")
     _update_charts(win, rows)
