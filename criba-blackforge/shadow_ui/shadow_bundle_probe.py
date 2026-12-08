@@ -495,7 +495,7 @@ def start_bundle_probe(app: Any, window: Any, home: Path, mode: str) -> BundlePr
             or not home.parent.name.startswith("criba-shadow-release-")
             or os.environ.get("CRIBASHADOW_HOME") != str(home)):
         raise RuntimeError("Bundled probe refuses any non-temporary user-data directory")
-    if mode in {"sources", "techniques"}:
+    if mode in {"sources", "techniques", "history-save", "history-reopen"}:
         system_temp = Path(tempfile.gettempdir()).resolve()
         if home.is_symlink() or not home.resolve().is_relative_to(system_temp):
             raise RuntimeError("Bundled local probe requires an isolated system-temp profile")
@@ -503,6 +503,10 @@ def start_bundle_probe(app: Any, window: Any, home: Path, mode: str) -> BundlePr
         from shadow_invention_probe import InventionProbe
 
         probe = InventionProbe(app, window, home, mode)
+    elif mode in {"history-save", "history-reopen"}:
+        from shadow_history_probe import HistoryBundleProbe
+
+        probe = HistoryBundleProbe(app, window, home, mode)
     else:
         probe = BundleProbe(app, window, home, mode)
     window._bundle_probe = probe
