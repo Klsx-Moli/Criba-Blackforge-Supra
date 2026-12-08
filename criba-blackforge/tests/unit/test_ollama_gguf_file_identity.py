@@ -52,4 +52,3 @@ def test_same_size_and_mtime_path_replacement_does_not_match(tmp_path, monkeypat
         monkeypatch.setattr(importer, "_check_path", lambda _path: second_stat)
         with pytest.raises(importer.OllamaImportError, match="cambi."):
             importer._check_file(first, source, first_stat, fd_stat)
-
