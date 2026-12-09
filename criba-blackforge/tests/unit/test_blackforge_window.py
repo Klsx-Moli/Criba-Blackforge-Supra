@@ -120,13 +120,18 @@ def test_send_to_supra_carries_case_lineage_and_keeps_channels_apart(
     assert "enviando" in window.supra_result.text()
     result = held[0].fn()
     dossier, lineage, kwargs = sent[0]
-    assert dossier["case_lineage"]["case_id"] == f"blackforge-{run_id}"
-    assert dossier["case_lineage"]["evidence_origins"] == ["GENERATED"]
-    assert dossier["case_lineage"]["authorization"] == "NONE"
+    from criba.blackforge_supra_bridge import lineage_from_dossier
+
+    recovered = lineage_from_dossier(dossier)
+    assert recovered == lineage
+    assert recovered.case_id == f"blackforge-{run_id}"
+    assert recovered.evidence_origins == ("GENERATED",)
+    assert recovered.authorization == "NONE"
     assert dossier["mechanism_version"].startswith("sha256:")
     assert len(dossier["mechanism_version"]) == len("sha256:") + 64
     assert kwargs["objective"] == "Reducir permisos excesivos de un agente"
-    assert lineage.fingerprint == dossier["case_lineage"]["fingerprint"]
+    carried = dossier["interpretacion"]["provenance"]["case_lineage"]
+    assert lineage.fingerprint == carried["fingerprint"]
     window._on_case_supra_done(result)
     text = window.supra_result.text()
     for channel in ("workflow", "verificación", "ejecución", "científico"):

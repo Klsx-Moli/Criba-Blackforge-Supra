@@ -89,6 +89,27 @@ class CaseLineage:
         return {**self.payload(), "fingerprint": self.fingerprint}
 
 
+def _lineage_payload(
+    *,
+    case_id: str,
+    revision: int,
+    scope: tuple[str, ...],
+    authorization: str,
+    origins: tuple[str, ...],
+    mechanism_version: str,
+    protocol_version: str,
+) -> dict[str, Any]:
+    return {
+        "case_id": case_id,
+        "revision": revision,
+        "scope": list(scope),
+        "authorization": authorization,
+        "evidence_origins": list(origins),
+        "mechanism_version": mechanism_version,
+        "protocol_version": protocol_version,
+    }
+
+
 def build_lineage(
     *,
     case_id: str,
@@ -108,18 +129,18 @@ def build_lineage(
     origins = _origins(evidence_origins)
     if not origins:
         raise ValueError("evidence_origins must declare what evidence exists")
-    payload = {
-        "case_id": _exact(case_id, "case_id"),
-        "revision": revision,
-        "scope": list(clean_scope),
-        "authorization": _exact(authorization, "authorization"),
-        "evidence_origins": list(origins),
-        "mechanism_version": canonical_sha256(_exact(mechanism, "mechanism")),
-        "protocol_version": canonical_sha256(_exact(protocol, "protocol")),
-    }
+    payload = _lineage_payload(
+        case_id=_exact(case_id, "case_id"),
+        revision=revision,
+        scope=clean_scope,
+        authorization=_exact(authorization, "authorization"),
+        origins=origins,
+        mechanism_version=canonical_sha256(_exact(mechanism, "mechanism")),
+        protocol_version=canonical_sha256(_exact(protocol, "protocol")),
+    )
     return CaseLineage(
         case_id=payload["case_id"],
-        revision=revision,
+        revision=payload["revision"],
         scope=clean_scope,
         authorization=payload["authorization"],
         evidence_origins=origins,
@@ -176,33 +197,83 @@ def build_case_dossier(
     prueba: Mapping[str, str],
     contexto: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """CRIBA dossier envelope carrying the full BLACKFORGE case lineage."""
+    """CRIBA dossier envelope carrying the full BLACKFORGE case lineage.
+
+    The SUPRA envelope forbids unknown top-level keys, so the lineage travels
+    inside ``interpretacion.provenance`` (a declared diagnostic channel that
+    SUPRA preserves verbatim in its planning receipt) and is recoverable with
+    :func:`lineage_from_dossier`.
+    """
     claim = _exact(hipotesis, "hipotesis")[:800]
     required_proof = (
-        "afirmacion_decisiva", "alternativa_explicativa", "observable",
-        "resultado_favorable_mecanismo", "resultado_favorable_alternativa",
-        "regla_decision", "condicion_fracaso",
+        "afirmacion_decisiva", "alternativa_explicativa", "intervencion_prueba",
+        "observable", "resultado_favorable_mecanismo",
+        "resultado_favorable_alternativa", "regla_decision", "condicion_fracaso",
     )
     proof = {field: _exact(prueba.get(field), field)[:400] for field in required_proof}
     proof["estado_prueba"] = "NO_EJECUTADA"
+    provenance: dict[str, Any] = {
+        "case_lineage": lineage.to_dict(),
+        "evidence_origins": list(lineage.evidence_origins),
+        "product": "BLACKFORGE",
+    }
+    if contexto:
+        provenance.update(dict(contexto))
     dossier: dict[str, Any] = {
         "dossier_id": f"dossier-{uuid4().hex}",
         "candidate_id": f"{lineage.case_id}@{lineage.revision}",
         "claim_id": "claim-" + hashlib.sha256(claim.encode("utf-8")).hexdigest()[:16],
         "mechanism_version": lineage.mechanism_version,
         "protocol_version": lineage.protocol_version,
-        "case_lineage": lineage.to_dict(),
         "problema": _exact(problema, "problema")[:400],
         "hipotesis": claim,
         "mecanismo": _exact(mecanismo, "mecanismo")[:800],
         "prueba_discriminante": proof,
-        "evidence_origins": list(lineage.evidence_origins),
+        "interpretacion": {"provenance": provenance},
         "estado": "SUPRA_EJECUCION_PENDIENTE",
         "creado_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
-    if contexto:
-        dossier["contexto"] = dict(contexto)
     return dossier
+
+
+def lineage_from_dossier(dossier: Mapping[str, Any]) -> CaseLineage:
+    """Recover and re-verify the lineage from a dossier or its SUPRA receipt."""
+    try:
+        raw = dossier["interpretacion"]["provenance"]["case_lineage"]
+        origins = dossier["interpretacion"]["provenance"]["evidence_origins"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("dossier does not carry a BLACKFORGE case lineage") from exc
+    if not isinstance(raw, Mapping):
+        raise ValueError("case lineage must be an object")
+    clean_scope = tuple(_exact(item, "scope item") for item in raw.get("scope") or ())
+    clean_origins = _origins(origins)
+    payload = _lineage_payload(
+        case_id=_exact(raw.get("case_id"), "case_id"),
+        revision=raw.get("revision"),
+        scope=clean_scope,
+        authorization=_exact(raw.get("authorization"), "authorization"),
+        origins=clean_origins,
+        mechanism_version=_exact(raw.get("mechanism_version"), "mechanism_version"),
+        protocol_version=_exact(raw.get("protocol_version"), "protocol_version"),
+    )
+    if type(payload["revision"]) is not int or payload["revision"] < 1:
+        raise ValueError("revision must be an integer >= 1")
+    canonical = re.compile(r"^sha256:[0-9a-f]{64}$")
+    for field in ("mechanism_version", "protocol_version"):
+        if not canonical.fullmatch(payload[field]):
+            raise ValueError(f"{field} must be canonical sha256:<64 lowercase hex>")
+    if canonical_sha256(payload) != raw.get("fingerprint"):
+        raise ValueError("case lineage fingerprint does not match its content")
+    return CaseLineage(
+        case_id=payload["case_id"],
+        revision=payload["revision"],
+        scope=clean_scope,
+        authorization=payload["authorization"],
+        evidence_origins=clean_origins,
+        mechanism_version=payload["mechanism_version"],
+        protocol_version=payload["protocol_version"],
+        fingerprint=raw["fingerprint"],
+    )
 
 
 @dataclass(frozen=True)
@@ -310,6 +381,7 @@ __all__ = [
     "build_lineage",
     "canonical_sha256",
     "lineage_from_case",
+    "lineage_from_dossier",
     "project_id_for_case",
     "promotion_verdict",
     "send_case_dossier",

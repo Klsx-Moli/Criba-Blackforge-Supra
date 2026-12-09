@@ -67,6 +67,7 @@ def test_dossier_carries_the_lineage_and_is_not_validated_by_construction():
         prueba={
             "afirmacion_decisiva": "la ruta resuelta incluye un rol",
             "alternativa_explicativa": "regla directa al usuario",
+            "intervencion_prueba": "resolver el modelo con el export declarativo",
             "observable": "modelo resuelve INHERITED con ruta",
             "resultado_favorable_mecanismo": "ruta con rol",
             "resultado_favorable_alternativa": "sin ruta, regla directa",
@@ -74,13 +75,33 @@ def test_dossier_carries_the_lineage_and_is_not_validated_by_construction():
             "condicion_fracaso": "veredicto ABSENT o INDETERMINATE",
         },
     )
-    assert dossier["case_lineage"] == lineage.to_dict()
+    # The SUPRA envelope forbids unknown top-level keys: the lineage travels in
+    # the declared interpretation provenance and is recoverable from it.
+    assert "case_lineage" not in dossier and "evidence_origins" not in dossier
+    assert bridge.lineage_from_dossier(dossier) == lineage
     assert dossier["mechanism_version"] == lineage.mechanism_version
     assert dossier["protocol_version"] == lineage.protocol_version
     assert dossier["candidate_id"] == "case-2026-12-09@1"
     assert dossier["estado"] == "SUPRA_EJECUCION_PENDIENTE"
     assert dossier["prueba_discriminante"]["estado_prueba"] == "NO_EJECUTADA"
-    assert dossier["evidence_origins"] == ["GENERATED"]
+
+
+def test_lineage_recovered_from_a_dossier_rejects_tampering():
+    lineage = _lineage()
+    dossier = bridge.build_case_dossier(
+        lineage,
+        problema="p", hipotesis="h", mecanismo="m",
+        prueba={
+            "afirmacion_decisiva": "a", "alternativa_explicativa": "b",
+            "intervencion_prueba": "i", "observable": "o",
+            "resultado_favorable_mecanismo": "r1",
+            "resultado_favorable_alternativa": "r2",
+            "regla_decision": "rd", "condicion_fracaso": "cf",
+        },
+    )
+    dossier["interpretacion"]["provenance"]["case_lineage"]["authorization"] = "DENIED"
+    with pytest.raises(ValueError, match="fingerprint"):
+        bridge.lineage_from_dossier(dossier)
 
 
 def test_dossier_requires_the_discriminant_proof_fields():

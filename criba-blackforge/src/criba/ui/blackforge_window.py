@@ -1385,6 +1385,7 @@ class BlackforgeWindow(QMainWindow):
             prueba={
                 "afirmacion_decisiva": str(entry.get("prueba_concreta") or ""),
                 "alternativa_explicativa": rival,
+                "intervencion_prueba": str(entry.get("prueba_concreta") or ""),
                 "observable": str(
                     entry.get("observable") or declared.get("metrica")
                     or entry.get("prueba_concreta") or ""
