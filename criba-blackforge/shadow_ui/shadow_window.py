@@ -1377,7 +1377,7 @@ class CandidatesWidget(QWidget):
             self.detail_title.setText(_t("shadow.detail.vacio"))
             self.detail_desc.setText(_t("shadow.detail.vacio.desc"))
 
-    def set_interpreter_entries(self, entries: list[dict[str, Any]]) -> None:
+    def set_interpreter_entries(self, entries: list[dict[str, Any]], *, initial_index: int = 0) -> None:
         """Carga las propuestas del run y enfoca la primera interpretación.
 
         La vista no concatena propuestas: cada avance conserva el bruto y la
@@ -1389,7 +1389,7 @@ class CandidatesWidget(QWidget):
         if not self.interpretation_entries:
             self.clear_interpreter_entries()
             return
-        self.show_interpreter_entry(0, focus_interpretation=True)
+        self.show_interpreter_entry(initial_index, focus_interpretation=True)
 
     def clear_interpreter_entries(self) -> None:
         """Borra la identidad de la interpretación al cambiar de run."""

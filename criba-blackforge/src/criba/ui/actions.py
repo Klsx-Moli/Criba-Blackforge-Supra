@@ -961,7 +961,14 @@ def _render_interpreter_outputs(win: Any, sheet: dict[str, Any]) -> None:
     candidates = getattr(win, "candidates", None)
     if candidates is None:
         return
-    candidates.set_interpreter_entries(list(sheet.get("entries", [])))
+    from .shadow_pertinence import initial_interpreter_index
+
+    entries = list(sheet.get("entries", []))
+    index = initial_interpreter_index(sheet.get("query"), entries)
+    if index:
+        candidates.set_interpreter_entries(entries, initial_index=index)
+    else:
+        candidates.set_interpreter_entries(entries)
 
 
 def _on_invented(win: Any, sheet: dict[str, Any]) -> None:

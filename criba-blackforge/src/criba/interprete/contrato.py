@@ -109,6 +109,11 @@ Responde JSON con:
 }
 Responde TODAS las preguntas Q1 a Q11. Una palabra clave no es una respuesta.
 Usa false o una objeción si un requisito falta. No declares novedad verificada.
+Solo si la propuesta mejora el objetivo del problema, puedes añadir "correspondencia" con
+"objetivo_cita" (cita literal de la pregunta), "mecanismo_cita" (cita literal del mecanismo),
+"metrica_cita" (cita literal de la métrica del protocolo), "vinculo" (por qué ese mecanismo y métrica
+responden al objetivo), y "mejora_objetivo": true. Si no puedes anclarlo, omite ese bloque.
+La correspondencia es una hipótesis de la crítica, no una mejora probada.
 Contrasta cada cita contra la evidencia entregada y cada restricción contra el mecanismo.
 Indica qué mecanismo alternativo produciría el mismo resultado y qué lo discriminaría.
 """
@@ -462,6 +467,18 @@ def schema_critica() -> dict[str, Any]:
             "intercambio_tecnicas_generico": {"type": "boolean"},
             "objeciones": {"type": "array", "items": {"$ref": "#/$defs/texto_respuesta"}},
             "incertidumbre": t,
+            "correspondencia": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["objetivo_cita", "mecanismo_cita", "metrica_cita", "vinculo", "mejora_objetivo"],
+                "properties": {
+                    "objetivo_cita": t,
+                    "mecanismo_cita": t,
+                    "metrica_cita": t,
+                    "vinculo": t,
+                    "mejora_objetivo": {"type": "boolean"},
+                },
+            },
             "respuestas_epistemologicas": {
                 "type": "object",
                 "required": [p.id for p in PREGUNTAS],

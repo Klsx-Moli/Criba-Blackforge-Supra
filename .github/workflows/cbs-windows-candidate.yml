@@ -1,0 +1,106 @@
+name: CBS Windows candidate
+
+on:
+  push:
+    branches: [dot/cbs-windows-candidate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shadow-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-shadow:
+    name: Build + isolated CribaShadow.exe smoke
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: criba-blackforge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: '0.11.28'
+          enable-cache: false
+          cache-dependency-glob: criba-blackforge/uv.lock
+      - name: Install CRIBA locked build dependencies
+        shell: pwsh
+        run: uv sync --all-extras --locked
+      - name: Make SUPRA importable in the same frozen runtime
+        shell: pwsh
+        run: |
+          python scripts/install_locked_supra_for_build.py --python .venv/Scripts/python.exe --supra ../supra
+          $criba = (Resolve-Path .).Path
+          $supra = (Resolve-Path ../supra/src).Path
+          "PYTHONPATH=$criba/src;$supra" >> $env:GITHUB_ENV
+      - name: Verify the Shadow recommendation, ranking and history
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SUPRA_USE_MODEL: 'false'
+          CRIBA_CATALOG_OFFLINE: '1'
+        run: |
+          $env:PYTHONPATH="$PWD;$PWD/src;$PWD/shadow_ui;$PWD/../supra/src"
+          uv run --no-sync python -m pytest -q tests/unit/test_shadow_product_focus.py tests/unit/test_shadow_real_flow_no_score.py tests/unit/test_shadow_history_identity.py
+          exit $LASTEXITCODE
+      - name: Build real onedir Windows executable
+        shell: pwsh
+        run: uv run --no-sync pyinstaller CribaShadow.spec --noconfirm --distpath (Join-Path $env:RUNNER_TEMP 'cbs-bundle') --workpath (Join-Path $env:RUNNER_TEMP 'cbs-pyinstaller-work')
+      - name: Smoke exe with ephemeral user data (NOT visual acceptance)
+        shell: pwsh
+        run: |
+          uv run --no-sync python scripts/verify_shadow_windows.py (Join-Path $env:RUNNER_TEMP 'cbs-bundle/CribaShadow/CribaShadow.exe') --output shadow-smoke.json
+          $result = $LASTEXITCODE
+          if (Test-Path shadow-smoke.json) { Get-Content shadow-smoke.json }
+          exit $result
+      - name: Complete bundle-to-SUPRA-to-restart journey (real EXE, no mocks)
+        shell: pwsh
+        run: |
+          uv run --no-sync python scripts/verify_shadow_bundle_journey.py (Join-Path $env:RUNNER_TEMP 'cbs-bundle/CribaShadow/CribaShadow.exe') --artifacts bundle-verification
+          $result = $LASTEXITCODE
+          if (Test-Path bundle-verification/bundle-e2e-result.json) {
+            Get-Content bundle-verification/bundle-e2e-result.json
+          }
+          exit $result
+      - name: Verify manual TRIZ through the actual packaged Shadow sidebar
+        shell: pwsh
+        run: |
+          uv run --no-sync python scripts/verify_shadow_bundle_techniques.py (Join-Path $env:RUNNER_TEMP 'cbs-bundle/CribaShadow/CribaShadow.exe') --artifacts bundle-verification
+          exit $LASTEXITCODE
+      - name: Package the exact tested Windows folder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:RUNNER_TEMP 'cbs-bundle/CribaShadow'
+          $package = Join-Path $env:RUNNER_TEMP 'deliverable'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          $exe = Join-Path $bundle 'CribaShadow.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'CribaShadow.exe missing' }
+          if (!(Test-Path -LiteralPath (Join-Path $bundle 'BLACKFORGE.exe') -PathType Leaf)) { throw 'BLACKFORGE.exe missing' }
+          $zip = Join-Path $package 'CBS-Windows-x64.zip'
+          python -m zipfile -c $zip $bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m zipfile -t $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @(
+            "Commit: $env:GITHUB_SHA"
+            ("CBS-Windows-x64.zip SHA256: " + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)
+            ("CribaShadow.exe SHA256: " + (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)
+          ) | Set-Content -LiteralPath (Join-Path $package 'CBS-Windows-verification.txt') -Encoding utf8
+      - name: Save runnable package from this successful run only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: CBS-Windows-x64
+          path: ${{ runner.temp }}/deliverable/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
