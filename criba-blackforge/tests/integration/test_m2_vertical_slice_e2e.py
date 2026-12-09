@@ -50,11 +50,24 @@ pytest.importorskip("PySide6")
 # The SUPRA venv is a separate component environment; each side runs under the
 # interpreter that actually owns its package (measured: the SUPRA venv has no
 # PySide6, so importing its server from the CRIBA interpreter is not a test).
+# When the dedicated venv is absent, the CRIBA interpreter may still own the
+# SUPRA runtime dependencies (fastapi/uvicorn): the server still runs as its
+# own subprocess with SUPRA's PYTHONPATH, so verify it instead of skipping a
+# P0 slice.  A skip is only honest when the runtime really cannot start.
 SUPRA_PYTHON = Path(os.getenv("SUPRA_E2E_PYTHON") or (
     REPO.parent / "supra" / ".venv" / "Scripts" / "python.exe"
 ))
-if not SUPRA_PYTHON.is_file():  # pragma: no cover - environment guard
-    pytest.skip("SUPRA venv not present; the real component cannot be launched", allow_module_level=True)
+if not SUPRA_PYTHON.is_file():
+    import importlib.util
+
+    if (SUPRA_SRC / "supra_agentic").is_dir() and importlib.util.find_spec("uvicorn"):
+        SUPRA_PYTHON = Path(sys.executable)
+    else:  # pragma: no cover - environment guard
+        pytest.skip(
+            "SUPRA venv not present and the current interpreter lacks uvicorn; "
+            "the real component cannot be launched",
+            allow_module_level=True,
+        )
 
 # TemporaryDirectory objects must outlive the functions that create them: a
 # collected directory is deleted out from under the state singleton and every
@@ -98,7 +111,9 @@ class _RealSupra:
                     "SUPRA_USE_MODEL": "false",
                 },
             )
-        deadline = time.monotonic() + 16
+        # Readiness wait, not a performance assertion: under a loaded machine
+        # (full suite in parallel) uvicorn can need more than 16 s to answer.
+        deadline = time.monotonic() + 30
         try:
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:

@@ -16,10 +16,15 @@ def test_ui_dynamic_model_strings_are_html_escaped():
         "escapeHtml(ver ? ver.rationale",
         "escapeHtml(rex.output_log)",
         "escapeHtml(chk.evidence_summary)",
-        "escapeHtml(p.objective.substring(0, 35))",
     ]
     for sentinel in required:
         assert sentinel in source
+    # The recent-project list no longer interpolates into innerHTML: it builds
+    # elements and assigns the truncated objective through textContent, which
+    # cannot execute markup. Keep the original intent (objective never reaches
+    # an HTML sink unescaped) expressed against the safer implementation.
+    assert "title.textContent = p.objective" in source
+    assert "innerHTML" not in source[source.index("const items = data.projects.map"):source.index("list.replaceChildren(...items);")]
 
 
 def test_escape_html_blocks_markup_payload_in_actual_js_helper():
@@ -76,7 +81,11 @@ def test_ui_restricted_step_uses_current_attempt_not_last_historical_result():
     source = APP_JS.read_text(encoding="utf-8")
     start = source.index("function currentAuthoritativeExecution")
     end = source.index("\nfunction renderProjectPosture", start)
-    helper = source[start:end]
+    is_record_start = source.index("function isRecord")
+    is_record_end = source.index("\n}\n", is_record_start) + 3
+    # currentAuthoritativeExecution depends on isRecord; extract the real
+    # helper from the same source instead of re-implementing it in the test.
+    helper = source[is_record_start:is_record_end] + source[start:end]
     prefix = r"""
 const states = {};
 function element(id) {

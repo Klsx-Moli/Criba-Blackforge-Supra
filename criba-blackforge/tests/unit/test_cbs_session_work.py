@@ -159,13 +159,51 @@ def test_supra_health_does_not_overwrite_candidate_or_apply_stale_answer(window,
     first = held_workers[-1][1]
     actions.on_supra(window)
     second = held_workers[-1][1]
-    good = {"health": {"status": "healthy", "service": "supra-agentic-taskmaster"}}
+    good = {
+        "health": {
+            "status": "healthy",
+            "service": "supra-agentic-taskmaster",
+            "version": "1.0.0",
+            "storage": {
+                "mode": "CONFIGURED_FILESYSTEM",
+                "durability": "depends-on-configured-filesystem",
+            },
+        }
+    }
     first.signals.done.emit(good)
     assert "comprobando" in window.right_panel.supra_health_status.text()
     second.signals.done.emit(good)
-    assert "saludable" in window.right_panel.supra_health_status.text()
+    text = window.right_panel.supra_health_status.text()
+    assert "saludable" in text
+    assert "CONFIGURED_FILESYSTEM" in text
+    assert "depends-on-configured-filesystem" in text
     assert window.content_label.text() == title
     assert window.content_sub.text() == subtitle
+
+
+def test_supra_health_declares_missing_storage_instead_of_assuming_durable(
+    window, held_workers,
+):
+    actions.on_supra(window)
+    worker = held_workers[-1][1]
+    worker.signals.done.emit(
+        {"health": {"status": "healthy", "service": "supra-agentic-taskmaster"}}
+    )
+    text = window.right_panel.supra_health_status.text()
+    assert "saludable" in text
+    assert "almacenamiento no declarado" in text
+
+
+def test_supra_health_rejects_a_different_service_identity(window, monkeypatch):
+    errors = []
+    monkeypatch.setattr(
+        actions, "show_error", lambda _win, title, message: errors.append((title, message))
+    )
+    actions._on_supra_health(
+        window, {"health": {"status": "healthy", "service": "otro-servicio"}}
+    )
+    assert errors and errors[0][0] == "SUPRA"
+    assert "no confirmada" in window.right_panel.supra_health_status.text()
 
 
 def test_cancelled_operation_drops_late_progress_but_can_deliver_its_terminal(
