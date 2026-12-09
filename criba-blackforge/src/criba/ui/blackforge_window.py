@@ -1022,6 +1022,18 @@ class BlackforgeWindow(QMainWindow):
         self.verification_notice = notice
         notice.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(notice)
+        # C2: the case crosses to the ONE SUPRA service (the one Shadow manages)
+        # through the same SupraClient.  The button only exists once a proposal
+        # was interpreted; it never runs anything itself.
+        self.send_supra = QPushButton("⚛  ENVIAR CASO A SUPRA")
+        self.send_supra.setObjectName("bfSendSupraButton")
+        self.send_supra.setEnabled(False)
+        self.send_supra.clicked.connect(self._send_case_to_supra)
+        layout.addWidget(self.send_supra)
+        self.supra_result = QLabel("SUPRA · sin lectura todavía")
+        self.supra_result.setObjectName("bfVerifyTitle")
+        self.supra_result.setWordWrap(True)
+        layout.addWidget(self.supra_result)
         row = QHBoxLayout()
         row.setSpacing(6)
         specs = (
@@ -1240,6 +1252,8 @@ class BlackforgeWindow(QMainWindow):
                 )
                 self._proposal_dialog.show()
                 self.ideas_title_label.setText("PROPUESTAS · MECANISMOS NO VALIDADOS")
+                if getattr(self, "send_supra", None) is not None:
+                    self.send_supra.setEnabled(True)
                 self.ideas_model.set_rows([
                     (str(index), str(entry.get("hipotesis") or entry["title"]),
                      " + ".join(entry.get("methods", [])), "Sin evaluar",
@@ -1321,6 +1335,136 @@ class BlackforgeWindow(QMainWindow):
             f"No se pudo completar la generación:\n{first_line}",
         )
         self.status_subtitle.setText("Generación no completada · revisa el aviso")
+
+    # ------------------------------------------------------------ SUPRA (C2-C5)
+    def _case_dossier_for_supra(self) -> tuple[Any, dict[str, Any]]:
+        """Build the case dossier from an interpreted proposal; never invent."""
+        from ..blackforge_supra_bridge import build_case_dossier, build_lineage
+
+        sheet = self.invent_sheet
+        if not isinstance(sheet, dict):
+            raise ValueError(
+                "Genera e interpreta una propuesta antes de enviarla a SUPRA."
+            )
+        entries = sheet.get("entries") or []
+        entry = next(
+            (item for item in entries if item.get("estado_interpretacion") == "PROPUESTA"),
+            None,
+        )
+        if entry is None:
+            raise ValueError("No hay ninguna propuesta interpretada (PROPUESTA).")
+        query = str(sheet.get("query") or self.query_input.text().strip())
+        declared = entry.get("prueba") if isinstance(entry.get("prueba"), dict) else {}
+        supuestos = [
+            str(item) for item in entry.get("supuestos") or [] if str(item).strip()
+        ]
+        rival = str(
+            declared.get("alternativa_explicativa")
+            or (supuestos[0] if supuestos else "")
+        )
+        run_id = str(entry.get("run_id") or sheet.get("run_id") or "sin-ejecucion")
+        lineage = build_lineage(
+            case_id=f"blackforge-{run_id}"[:64],
+            revision=1,
+            scope=(
+                f"consulta:{query[:120]}",
+                "exclusion:sin-ejecucion-contra-objetivos",
+            ),
+            # The proof was not executed: no authorization exists yet.
+            authorization="NONE",
+            # Ideas are generated, not observed: promotion stays proposed.
+            evidence_origins=["GENERATED"],
+            mechanism=str(entry.get("mecanismo") or ""),
+            protocol=str(entry.get("prueba_concreta") or ""),
+        )
+        dossier = build_case_dossier(
+            lineage,
+            problema=query,
+            hipotesis=str(entry.get("hipotesis") or entry.get("title") or ""),
+            mecanismo=str(entry.get("mecanismo") or ""),
+            prueba={
+                "afirmacion_decisiva": str(entry.get("prueba_concreta") or ""),
+                "alternativa_explicativa": rival,
+                "observable": str(
+                    entry.get("observable") or declared.get("metrica")
+                    or entry.get("prueba_concreta") or ""
+                ),
+                "resultado_favorable_mecanismo": str(
+                    entry.get("resultado_favorable_mecanismo")
+                    or declared.get("resultado_favorable_mecanismo")
+                    or entry.get("hipotesis") or ""
+                ),
+                "resultado_favorable_alternativa": str(
+                    entry.get("resultado_favorable_alternativa")
+                    or declared.get("resultado_favorable_alternativa")
+                    or rival
+                ),
+                "regla_decision": str(
+                    entry.get("regla_decision") or declared.get("umbral")
+                    or entry.get("prueba_concreta") or ""
+                ),
+                "condicion_fracaso": str(
+                    entry.get("condicion_fracaso")
+                    or declared.get("condicion_fracaso") or ""
+                ),
+            },
+            contexto={
+                "product": "BLACKFORGE",
+                "evidence_mode": str(entry.get("evidence_mode") or ""),
+            },
+        )
+        return lineage, dossier
+
+    def _send_case_to_supra(self) -> None:
+        if getattr(self, "_supra_send_running", False):
+            return
+        try:
+            lineage, dossier = self._case_dossier_for_supra()
+            from ..supra_dossier import guardar_dossier
+
+            saved = guardar_dossier(dossier)
+        except (ValueError, OSError) as exc:
+            self.supra_result.setText(f"SUPRA · no enviado: {exc}")
+            return
+        self._supra_send_running = True
+        self.send_supra.setEnabled(False)
+        self.supra_result.setText(
+            f"SUPRA · enviando {dossier['candidate_id']} (dossier {saved.name})…"
+        )
+        objective = str(dossier["problema"])
+        from ..blackforge_supra_bridge import send_case_dossier
+        from .actions import Worker, _start_worker
+
+        worker = Worker(lambda: send_case_dossier(dossier, lineage, objective=objective))
+        worker.signals.done.connect(self._on_case_supra_done)
+        worker.signals.fail.connect(self._on_case_supra_failed)
+        _start_worker(self, worker)
+
+    def _on_case_supra_done(self, report: Any) -> None:
+        self._supra_send_running = False
+        self.send_supra.setEnabled(True)
+        if not isinstance(report, dict):
+            self.supra_result.setText("SUPRA · respuesta no válida")
+            return
+        read = report.get("read") or {}
+        promotion = report.get("promotion") or {}
+        self.supra_result.setText(
+            f"SUPRA {report.get('project_id')}: estado {read.get('status')} · "
+            f"workflow {read.get('workflow_status')} · "
+            f"verificación {read.get('verification_status')} · "
+            f"ejecución {read.get('secure_sandbox_status')} · "
+            f"científico {read.get('scientific_status')}\n"
+            f"Promoción: {promotion.get('status')} ({promotion.get('reason')})"
+        )
+
+    def _on_case_supra_failed(self, message: str) -> None:
+        self._supra_send_running = False
+        self.send_supra.setEnabled(True)
+        first = next(iter(str(message).splitlines()), "sin detalle")
+        self.supra_result.setText(f"SUPRA · NO CONFIRMADO: {first[:200]}")
+        QMessageBox.warning(
+            self, "BLACKFORGE · SUPRA", f"No se pudo enviar el caso:\n{first}"
+        )
 
     def _open_models(self) -> None:
         from .model_settings_dialog import open_model_settings
