@@ -61,8 +61,13 @@ def _gguf_path(value: Any) -> Path:
     return path
 
 
-def _stat_key(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def _stat_key(info: os.stat_result) -> tuple[int, int, int, int]:
+    # ctime is deliberately excluded: on Windows the path-based stat can report
+    # a stale change time right after a write while fstat on the open handle
+    # reports the fresh one, which turned a real content change into a false
+    # UNKNOWN.  Device, file index, size and mtime still detect replacement,
+    # truncation or a write during the read.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
 def _local_file(path: Path, hash_file: bool) -> dict[str, Any]:

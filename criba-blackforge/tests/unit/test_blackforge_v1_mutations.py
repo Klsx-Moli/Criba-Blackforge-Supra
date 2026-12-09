@@ -27,17 +27,23 @@ sys.path.insert(0, str(Path(__file__).parent))
 def _run(test_id: str) -> bool:
     """Return True when the named test FAILS (the mutation was detected)."""
     import subprocess
+    import tempfile
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(SRC.parent)
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "pytest",
-            f"{ROOT / 'tests' / 'unit' / 'test_blackforge_v1_negative10.py'}::{test_id}",
-            "-q", "-p", "no:cacheprovider", "--no-header", "-x",
-        ],
-        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300,
-    )
+    # The system temp's pytest-current raises PermissionError on this machine
+    # and turns a detected mutation into an internal error, so the base temp
+    # directory is owned by this probe.
+    with tempfile.TemporaryDirectory(prefix="bf-mut-") as base:
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest",
+                f"{ROOT / 'tests' / 'unit' / 'test_blackforge_v1_negative10.py'}::{test_id}",
+                "-q", "-p", "no:cacheprovider", "--no-header", "-x",
+                f"--basetemp={base}",
+            ],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300,
+        )
     return result.returncode == 1 and "1 failed" in result.stdout
 
 

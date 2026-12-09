@@ -129,8 +129,8 @@ def test_packaged_assets_compare_body_and_status_via_loopback(tmp_path, bad_path
         name = path.rsplit("/", 1)[-1] or "index.html"
         (tmp_path / name).write_bytes(data)
     with ThreadingHTTPServer(("127.0.0.1", 0), ReadOnlyFixture) as server:
-        (tmp_path / "supra-managed-port").write_text(
-            f"SUPRA_PORT_V1 {server.server_port}\n", encoding="ascii",
+        (tmp_path / "supra-managed-port").write_bytes(
+            f"SUPRA_PORT_V1 {server.server_port}\n".encode("ascii"),
         )
         thread = threading.Thread(target=server.serve_forever)
         thread.start()

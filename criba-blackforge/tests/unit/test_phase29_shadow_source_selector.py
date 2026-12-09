@@ -91,7 +91,11 @@ def test_hermes_catalog_requires_user_selection_and_no_free_claim(win, app):
     assert "precio no verificado" in selector.itemData(index, Qt.ItemDataRole.ToolTipRole)
     assert "· free" not in label
     selector.setCurrentIndex(index)
-    assert "provider/actual-model" in win.header.model_btn.text()
+    # The header button deliberately elides its text to a fixed pixel width
+    # (font metrics differ per host), so the full identity is asserted where it
+    # is always preserved: the tooltip.  The visible text must never claim free.
+    assert "provider/actual-model" in win.header.model_btn.toolTip()
+    assert "free" not in win.header.model_btn.text()
 
 
 @pytest.mark.parametrize("selection", ("source", "catalog_only", "cancelled_ollama"))
@@ -100,7 +104,7 @@ def test_non_executable_selection_clears_previous_model_labels(win, monkeypatch,
     previous = "fixture/previous-hermes"
     selector.addItem(previous, ("openai_compatible", previous))
     selector.setCurrentIndex(selector.count() - 1)
-    assert previous in win.header.model_btn.text()
+    assert previous in win.header.model_btn.toolTip()
     assert previous in win.footer.model_block._title_label.text()
 
     if selection == "source":
