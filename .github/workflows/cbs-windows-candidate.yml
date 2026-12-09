@@ -50,8 +50,20 @@ jobs:
           CRIBA_CATALOG_OFFLINE: '1'
         run: |
           $env:PYTHONPATH="$PWD;$PWD/src;$PWD/shadow_ui;$PWD/../supra/src"
-          uv run --no-sync python -m pytest -q tests/unit/test_shadow_product_focus.py tests/unit/test_shadow_real_flow_no_score.py tests/unit/test_shadow_history_identity.py
-          exit $LASTEXITCODE
+          # Each suite creates/destroys Qt windows and workers. A clean process
+          # prevents one suite's Qt lifetime from contaminating the next.
+          $suites = @(
+            'tests/unit/test_shadow_product_focus.py',
+            'tests/unit/test_shadow_real_flow_no_score.py',
+            'tests/unit/test_shadow_history_identity.py',
+            'tests/unit/test_shadow_gguf_button.py',
+            'tests/unit/test_gguf_loader.py',
+            'tests/unit/test_shadow_gguf_modal_offscreen.py'
+          )
+          foreach ($suite in $suites) {
+            uv run --no-sync python -m pytest -q $suite
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Build real onedir Windows executable
         shell: pwsh
         run: uv run --no-sync pyinstaller CribaShadow.spec --noconfirm --distpath (Join-Path $env:RUNNER_TEMP 'cbs-bundle') --workpath (Join-Path $env:RUNNER_TEMP 'cbs-pyinstaller-work')
