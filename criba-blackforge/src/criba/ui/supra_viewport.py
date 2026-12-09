@@ -16,6 +16,36 @@ def select_supra_tab(candidates: Any) -> None:
     candidates.output_tabs.setCurrentWidget(candidates.supra_output)
 
 
+def _ensure_label_readable(scroll: Any, label: Any) -> None:
+    scroll.ensureWidgetVisible(label, 8, 8)
+    viewport_fn = getattr(scroll, "viewport", None)
+    if not callable(viewport_fn):
+        return
+    viewport = viewport_fn()
+    rect = viewport.rect()
+    if rect.isEmpty():
+        return
+    # In a narrow window Qt may scroll to the label's focus rectangle,
+    # leaving only a sliver of its wrapped receipt text visible. Verify
+    # against the actual viewport and reveal the label itself if clipped.
+    label_rect = label.rect()
+    top = label.mapTo(viewport, label_rect.topLeft()).y()
+    bottom = label.mapTo(viewport, label_rect.bottomLeft()).y()
+    if label_rect.height() > rect.height():
+        center = (top + bottom) // 2
+        if rect.top() <= center <= rect.bottom():
+            return
+        shift = center - rect.center().y()
+    elif top < rect.top():
+        shift = top - rect.top()
+    elif bottom > rect.bottom():
+        shift = bottom - rect.bottom()
+    else:
+        return
+    bar = scroll.verticalScrollBar()
+    bar.setValue(bar.value() + shift)
+
+
 def reveal_supra_viewport(
     win: Any, *, enqueue: Callable[[Callable[[], None]], None] | None = None,
 ) -> None:
@@ -85,7 +115,7 @@ def reveal_supra_viewport(
                     layout.activate()
                 if not current():
                     return
-                scroll.ensureWidgetVisible(label, 8, 8)
+                _ensure_label_readable(scroll, label)
         except RuntimeError:
             # Qt may destroy the window between scheduling and delivery.
             return
@@ -94,6 +124,7 @@ def reveal_supra_viewport(
     if enqueue is None:
         from PySide6.QtCore import QTimer
 
-        QTimer.singleShot(0, reveal)
+        # A queued geometry update can land after the immediate zero-timer.
+        QTimer.singleShot(35, reveal)
     else:
         enqueue(reveal)
