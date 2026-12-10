@@ -1,7 +1,6 @@
 """Exports distinguish an absent assessment from a measured zero."""
 import pytest
 from fastapi.testclient import TestClient
-
 from supra_agentic import service
 from supra_agentic.models import StrategyCandidate
 from supra_agentic.state import ProjectStateManager

@@ -73,7 +73,11 @@ class Worker(QRunnable):
             try:
                 self.signals.finished.emit()
             except RuntimeError:
-                return  # La ventana ya no existe; nadie escucha.
+                # La ventana ya no existe; nadie escucha. Aqui NO se puede
+                # usar `return`: un `return` dentro de `finally` descarta la
+                # excepción que estuviera en vuelo, como KeyboardInterrupt,
+                # SystemExit u otra BaseException de `fn`.
+                pass
 
 
 class _ViewWork:

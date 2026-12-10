@@ -1,10 +1,11 @@
+import json
 import subprocess
 from pathlib import Path
 
 APP_JS = Path(__file__).parents[2] / "src" / "supra_agentic" / "web" / "app.js"
 
 
-def test_ui_dynamic_model_strings_are_html_escaped():
+def test_ui_html_renderers_escape_dynamic_model_strings():
     source = APP_JS.read_text(encoding="utf-8")
     required = [
         "escapeHtml(posture.objective)",
@@ -16,7 +17,6 @@ def test_ui_dynamic_model_strings_are_html_escaped():
         "escapeHtml(ver ? ver.rationale",
         "escapeHtml(rex.output_log)",
         "escapeHtml(chk.evidence_summary)",
-        "escapeHtml(p.objective.substring(0, 35))",
     ]
     for sentinel in required:
         assert sentinel in source
@@ -67,17 +67,14 @@ const completed = stepIds.filter(s => element(`step-${s}`).classList.contains('c
 console.log(JSON.stringify({tag: element('current-stage-tag').innerText, completed}));
 '''
     result = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
-    import json
     observed = json.loads(result.stdout)
     assert observed == {"tag": "BLOCKED", "completed": []}
 
 
 def test_ui_restricted_step_uses_current_attempt_not_last_historical_result():
-    source = APP_JS.read_text(encoding="utf-8")
-    start = source.index("function currentAuthoritativeExecution")
-    end = source.index("\nfunction renderProjectPosture", start)
-    helper = source[start:end]
     prefix = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
 const states = {};
 function element(id) {
   if (!states[id]) states[id] = {
@@ -91,8 +88,11 @@ function element(id) {
   };
   return states[id];
 }
-const document = { getElementById: element };
+const document = { getElementById: element, addEventListener() {} };
 const window = {};
+const context = vm.createContext({document, window, element, console});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+vm.runInContext(`
 """
     suffix = r"""
 const currentAttempt = 'attempt-' + 'a'.repeat(32);
@@ -106,15 +106,25 @@ const posture = {
   ]
 };
 setUIState('COMPLETED', 'COMPLETED', posture);
+const forward = element('step-restricted').classList.contains('completed');
+const completedActive = element('step-completed').classList.contains('active');
+posture.restricted_execution_results = [
+  {attempt_id: currentAttempt, attempt_generation: 2, passed: false, identity_bound: true},
+  {attempt_id: staleAttempt, attempt_generation: 1, passed: true, identity_bound: true}
+];
+setUIState('COMPLETED', 'COMPLETED', posture);
 console.log(JSON.stringify({
-  restrictedCompleted: element('step-restricted').classList.contains('completed'),
-  completedActive: element('step-completed').classList.contains('active')
+  restrictedCompleted: forward,
+  completedActive,
+  staleSuccessIgnored: !element('step-restricted').classList.contains('completed')
 }));
+`, context);
 """
-    result = subprocess.run(["node", "-e", prefix + helper + suffix], check=True, capture_output=True, text=True)
-    import json
+    result = subprocess.run(
+        ["node", "-e", prefix + suffix, str(APP_JS)], check=True, capture_output=True, text=True
+    )
     observed = json.loads(result.stdout)
-    assert observed == {"restrictedCompleted": True, "completedActive": True}
+    assert observed == {"restrictedCompleted": True, "completedActive": True, "staleSuccessIgnored": True}
 
 
 
@@ -140,7 +150,6 @@ console.log(JSON.stringify({
 }));
 """
     result = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
-    import json
     observed = json.loads(result.stdout)
     assert observed["jsonCollision"] is True
     assert observed["authority"] is None

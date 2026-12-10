@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path, PureWindowsPath
@@ -46,7 +47,7 @@ def _check_path(path: Path) -> os.stat_result:
         raise OllamaImportError(
             "Selecciona una ruta local absoluta; no se admiten rutas UNC o de dispositivo."
         )
-    if os.name == "nt":
+    if sys.platform == "win32":
         # A drive-letter mapping can still be a UNC share. Allow only local
         # storage, including removable disks (the typical GGUF USB workflow).
         import ctypes
@@ -151,7 +152,7 @@ def _exchange(
         conn.close()
 
 
-def _json_object(raw: bytes) -> dict:
+def _json_object(raw: bytes) -> dict[str, object]:
     try:
         result = json.loads(raw)
     except (ValueError, RecursionError) as exc:

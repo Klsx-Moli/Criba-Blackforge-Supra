@@ -41,14 +41,17 @@ function listing(projects = [], storageErrors = []) {
 }
 
 function harness(handler) {
-    const ids = new Map(), downloads = [], calls = [], revoked = [];
+    const ids = new Map(), downloads = [], calls = [], revoked = [], htmlWrites = [];
     let allowResubmission = false;
     const confirmations = [];
     function element(tag = '') {
         const nodes = [], attrs = {}, classes = new Set();
+        let html = "";
         return {
             tag, nodes, attrs, classes, children: [],
             dataset: {}, style: {}, value: '', textContent: '', innerText: '',
+            get innerHTML() { return html; },
+            set innerHTML(value) { html = value; htmlWrites.push({ tag, value }); },
             disabled: false, hidden: false,
             classList: {
                 add: (...names) => names.forEach(name => classes.add(name)),
@@ -103,7 +106,7 @@ function harness(handler) {
     });
     vm.runInContext(source, context);
     return {
-        byId, downloads, calls, revoked, confirmations,
+        byId, downloads, calls, revoked, confirmations, htmlWrites,
         allowResubmission: () => { allowResubmission = true; },
         eval: expression => vm.runInContext(expression, context),
     };
@@ -272,4 +275,21 @@ test('unverified durable copies remain readable but cannot be exported from the 
         assert.equal(bad.calls.filter(([url]) => url.includes('/export/')).length, 0);
         assert.equal(bad.downloads.length, 0);
     }
+});
+
+
+test('recent titles render literally, independently of length, without an HTML write', async () => {
+    const short = '<b>literal & text</b>';
+    const long = '<strong>' + 'c'.repeat(40) + '</strong>';
+    const env = harness(() => listing([
+        { project_id: 'Short', objective: short, stage: 'RECEIVED' },
+        { project_id: 'Long', objective: long, stage: 'COMPLETED' }
+    ]));
+    await env.eval('loadRecentProjects()');
+    const [shortItem, longItem] = env.byId('recent-list').children;
+    assert.equal(shortItem.tag, 'button');
+    assert.equal(shortItem.children[0].textContent, short);
+    assert.equal(longItem.children[0].textContent, long.slice(0, 35) + '…');
+    assert.equal(longItem.children[1].textContent, 'COMPLETED');
+    assert.deepEqual(env.htmlWrites, []);
 });

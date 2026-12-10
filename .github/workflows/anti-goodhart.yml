@@ -3,7 +3,7 @@ name: Anti-Goodhart RETRYBOX Gate
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dot/cbs-audit33-integration-20261210]
   workflow_dispatch:
 
 jobs:
@@ -16,12 +16,12 @@ jobs:
       run:
         working-directory: criba-blackforge
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4
         with:
           fetch-depth: 0
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v5
         with:
           python-version: "3.11"
 

@@ -10,9 +10,12 @@ import os
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+if TYPE_CHECKING:
+    from .opencode_catalog import OpenCodeModel
 
 _URLS = {
     "hermes": "http://127.0.0.1:8645/v1/models",
@@ -134,7 +137,7 @@ def _zero_price_reported(entry: dict[str, Any]) -> bool:
     )
 
 
-def _read_opencode() -> tuple:
+def _read_opencode() -> tuple[OpenCodeModel, ...]:
     from .opencode_catalog import parse_opencode_legacy, parse_opencode_v2
 
     try:

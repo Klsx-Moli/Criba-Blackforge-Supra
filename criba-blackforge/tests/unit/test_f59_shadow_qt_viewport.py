@@ -28,7 +28,9 @@ def qapp():
 
 @pytest.mark.parametrize("resolution", [(1366, 768), (1920, 1080)])
 @pytest.mark.parametrize("mode", ["vertical", "restore"])
-def test_accepted_result_reveals_real_shadow_viewports(qapp, tmp_path, monkeypatch, resolution, mode):
+def test_accepted_result_reveals_real_shadow_viewports(
+    qapp, qtbot, tmp_path, monkeypatch, resolution, mode
+):
     monkeypatch.setenv("CRIBASHADOW_HOME", str(tmp_path))
     monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "models.json"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
@@ -69,20 +71,21 @@ def test_accepted_result_reveals_real_shadow_viewports(qapp, tmp_path, monkeypat
         else:
             actions._on_supra_restore_done(win, report)
             assert win.refs["ideaTitle"].text() == f"SUPRA recuperado · {project_id}"
-        # Allow the product's queued reveal to run; the test never scrolls to
-        # make its final assertions pass.
-        for _ in range(5):
-            qapp.processEvents()
-        for scroll, label in (
-            (win.candidates_scroll, win.refs["ideaTitle"]),
-            (win.right_panel_scroll, win.right_panel.supra_result_status),
-        ):
-            viewport = scroll.viewport()
-            point = label.mapTo(viewport, label.rect().center())
-            assert label.isVisibleTo(win)
-            assert viewport.rect().contains(point), (
-                mode, resolution, point, viewport.rect(), scroll.verticalScrollBar().value()
-            )
+        # Geometry can settle across multiple event turns. Wait for the
+        # promised result, not a fixed number of processEvents calls or sleep.
+        def both_results_are_readable():
+            for scroll, label in (
+                (win.candidates_scroll, win.refs["ideaTitle"]),
+                (win.right_panel_scroll, win.right_panel.supra_result_status),
+            ):
+                viewport = scroll.viewport()
+                point = label.mapTo(viewport, label.rect().center())
+                assert label.isVisibleTo(win), (mode, resolution, label.text())
+                assert viewport.rect().contains(point), (
+                    mode, resolution, point, viewport.rect(), scroll.verticalScrollBar().value()
+                )
+
+        qtbot.waitUntil(both_results_are_readable, timeout=1000)
         tabs = win.candidates.output_tabs
         output = win.candidates.supra_output
         assert tabs.isTabVisible(tabs.indexOf(output))
