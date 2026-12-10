@@ -115,3 +115,11 @@ usaba etiqueta flotante.
 **Siguiente acción:** que el propietario declare cuál de las dos líneas
 (`dot/cbs-windows-candidate` o `integration/cbs-autonomous`) es la candidata, y
 que su CI llegue a verde antes de abrir un PR de integración por bloques.
+
+## Verificación en CI de esta rama
+
+| Workflow | Run | Resultado |
+|---|---|---|
+| Monorepo CI (+ Anti-Goodhart 48436348017 y Shadow smoke 48436348021) | `48436347972` | **success** |
+
+Medido el 2026-12-10 sobre `agent/Klsx-Moli/Criba-Blackforge-Supra/20261210/fase0-baseline`. No es una promesa: es el resultado del pipeline del repositorio sobre estos commits.
