@@ -4256,13 +4256,38 @@ def _set_supra_health_text(win: Any, value: str) -> None:
         label.setText(value)
 
 
+def _supra_health_text(health: dict[str, Any]) -> str:
+    """Identify the healthy service and declare what the storage answer means.
+
+    ``/health`` reports ``storage`` as a mode plus its durability.  A missing or
+    malformed block is said to be undeclared instead of assuming a durable
+    filesystem.  Health is still not file verification.
+    """
+    parts = ["SUPRA · servicio saludable"]
+    version = health.get("version")
+    if isinstance(version, str) and version.strip():
+        parts.append(f"v{version.strip()}")
+    storage = health.get("storage")
+    mode = storage.get("mode") if isinstance(storage, dict) else None
+    durability = storage.get("durability") if isinstance(storage, dict) else None
+    if isinstance(mode, str) and mode.strip():
+        detail = f"almacenamiento {mode.strip()}"
+        if isinstance(durability, str) and durability.strip():
+            detail += f" ({durability.strip()})"
+        parts.append(detail)
+    else:
+        parts.append("almacenamiento no declarado")
+    parts.append("salud, no verificación de archivo")
+    return " · ".join(parts)
+
+
 def _on_supra_health(win: Any, report: dict[str, Any]) -> None:
     health = report.get("health")
     if (not isinstance(health, dict) or health.get("status") != "healthy"
             or health.get("service") != "supra-agentic-taskmaster"):
         _on_supra_health_failed(win, "La respuesta no acredita un servicio SUPRA saludable.")
         return
-    _set_supra_health_text(win, "SUPRA · servicio saludable (salud, no verificación de archivo)")
+    _set_supra_health_text(win, _supra_health_text(health))
     win.nav["navSupra"].setChecked(False)
     _activity(win, "cyan", "SUPRA: salud del servicio confirmada.")
     _suggest(win, None)

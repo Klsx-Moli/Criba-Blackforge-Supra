@@ -52,6 +52,94 @@ def test_blackforge_is_a_standalone_target_dashboard(qt_app) -> None:
     window.close()
 
 
+def test_send_to_supra_requires_a_proposal_and_does_not_call_out(
+    qt_app, tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("CRIBASHADOW_HOME", str(tmp_path))
+    window = BlackforgeWindow(database=str(tmp_path / "bf.sqlite3"))
+    window.show()
+    qt_app.processEvents()
+    assert not window.send_supra.isEnabled()
+    called: list[tuple] = []
+    monkeypatch.setattr(
+        "criba.blackforge_supra_bridge.send_case_dossier",
+        lambda *args, **kwargs: called.append((args, kwargs)),
+    )
+    window._send_case_to_supra()
+    assert "no enviado" in window.supra_result.text()
+    assert called == []
+    window.close()
+
+
+def test_send_to_supra_carries_case_lineage_and_keeps_channels_apart(
+    qt_app, tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("CRIBASHADOW_HOME", str(tmp_path))
+    window = BlackforgeWindow(database=str(tmp_path / "bf.sqlite3"))
+    run_id = "a" * 32
+    window.invent_sheet = {
+        "query": "Reducir permisos excesivos de un agente",
+        "run_id": run_id,
+        "entries": [{
+            "candidate_id": "c1",
+            "run_id": run_id,
+            "estado_interpretacion": "PROPUESTA",
+            "hipotesis": "El permiso se hereda de un rol",
+            "mecanismo": "herencia rol -> regla",
+            "prueba_concreta": "resolver el modelo y observar la ruta",
+            "condicion_fracaso": "si la ruta no aparece, el caso no decide",
+            "supuestos": ["existe un rol con la regla"],
+            "prueba": {"alternativa_explicativa": "regla directa al usuario"},
+        }],
+    }
+    held: list = []
+    monkeypatch.setattr(
+        "criba.ui.actions._start_worker",
+        lambda _win, worker, mode="": held.append(worker),
+    )
+    report = {
+        "project_id": "bf-blackforge-" + run_id,
+        "read": {
+            "status": "success", "workflow_status": "COMPLETED",
+            "verification_status": "NOT_APPLICABLE",
+            "secure_sandbox_status": "NOT_REPORTED",
+            "scientific_status": "NOT_VALIDATED",
+        },
+        "promotion": {
+            "status": "MECHANISM_PROPOSED_UNVALIDATED",
+            "reason": "EVIDENCE_ORIGIN_NOT_OBSERVED_ACCREDITED",
+        },
+    }
+    sent: list = []
+    monkeypatch.setattr(
+        "criba.blackforge_supra_bridge.send_case_dossier",
+        lambda dossier, lineage, **kwargs: sent.append((dossier, lineage, kwargs)) or report,
+    )
+    window._send_case_to_supra()
+    assert held, "the send must run away from the GUI thread"
+    assert "enviando" in window.supra_result.text()
+    result = held[0].fn()
+    dossier, lineage, kwargs = sent[0]
+    from criba.blackforge_supra_bridge import lineage_from_dossier
+
+    recovered = lineage_from_dossier(dossier)
+    assert recovered == lineage
+    assert recovered.case_id == f"blackforge-{run_id}"
+    assert recovered.evidence_origins == ("GENERATED",)
+    assert recovered.authorization == "NONE"
+    assert dossier["mechanism_version"].startswith("sha256:")
+    assert len(dossier["mechanism_version"]) == len("sha256:") + 64
+    assert kwargs["objective"] == "Reducir permisos excesivos de un agente"
+    carried = dossier["interpretacion"]["provenance"]["case_lineage"]
+    assert lineage.fingerprint == carried["fingerprint"]
+    window._on_case_supra_done(result)
+    text = window.supra_result.text()
+    for channel in ("workflow", "verificación", "ejecución", "científico"):
+        assert channel in text
+    assert "MECHANISM_PROPOSED_UNVALIDATED" in text
+    window.close()
+
+
 def test_standalone_blackforge_reuses_engine_and_dispatches_all_modes(qt_app) -> None:
     window = BlackforgeWindow()
     seen: set[str] = set()

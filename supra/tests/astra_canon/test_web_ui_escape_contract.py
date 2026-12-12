@@ -20,6 +20,12 @@ def test_ui_html_renderers_escape_dynamic_model_strings():
     ]
     for sentinel in required:
         assert sentinel in source
+    # The recent-project list no longer interpolates into innerHTML: it builds
+    # elements and assigns the truncated objective through textContent, which
+    # cannot execute markup. Keep the original intent (objective never reaches
+    # an HTML sink unescaped) expressed against the safer implementation.
+    assert "title.textContent = p.objective" in source
+    assert "innerHTML" not in source[source.index("const items = data.projects.map"):source.index("list.replaceChildren(...items);")]
 
 
 def test_escape_html_blocks_markup_payload_in_actual_js_helper():

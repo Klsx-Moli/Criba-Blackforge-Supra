@@ -172,6 +172,11 @@ def test_packaged_probe_logic_in_fresh_unfrozen_process(tmp_path, monkeypatch):
         "CRIBASHADOW_HOME": str(home),
         "CRIBA_MODEL_CONFIG": str(home / "models.json"),
         "PYTHONPATH": os.pathsep.join(map(str, [root / "src", root / "shadow_ui"])),
+        # The probe refuses profiles outside the system temp.  This harness owns
+        # its temp directory (pytest may run with a custom basetemp), so the
+        # child's temp is declared instead of assuming pytest's default.
+        "TEMP": str(tmp_path),
+        "TMP": str(tmp_path),
     }
     env.pop("CRIBA_IIE_EXTRA_SOURCES", None)
     code = """
