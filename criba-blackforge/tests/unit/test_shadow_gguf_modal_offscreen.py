@@ -32,4 +32,3 @@ def test_real_gguf_file_selector_and_cancellation(qtbot,tmp_path,route):
     assert len(seen)==1 and seen[0][0]!="wrong-dialog" and "*.gguf" in " ".join(seen[0][1])
     assert selector.currentIndex()==previous
     assert not Path(os.environ["CRIBA_MODEL_CONFIG"]).exists()
-

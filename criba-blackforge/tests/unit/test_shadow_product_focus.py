@@ -53,4 +53,3 @@ def test_shadow_first_proposal_uses_anchored_evidence_without_reordering(qtbot,t
     assert win.candidates.interpretation_entries==original["entries"]
     assert win.candidates.interpretation_index==expected
     assert rows[expected]["mecanismo"] in win.candidates.interpretation_output.toPlainText()
-
