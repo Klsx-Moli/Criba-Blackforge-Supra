@@ -1,0 +1,52 @@
+name: CBS Qt Windows A-B
+on:
+  push:
+    branches: [dot/cbs-fable-qt-windows-ab-20261212]
+    paths: [.github/workflows/cbs-qt-windows-ab.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [base, patched]
+        seed: [20261211, 20261212]
+    name: "${{ matrix.version }} / seed ${{ matrix.seed }}"
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: criba-blackforge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.version == 'base' && '4bdf2aecd6c5b6a1a61bd50bc5801bbf8172a57a' || '6ab64f3267477da0a5c17fae2565893aea3d6893' }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11.9'
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: '0.11.28'
+          enable-cache: true
+          cache-dependency-glob: criba-blackforge/uv.lock
+      - name: Install locked dependencies and record versions
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          Get-FileHash uv.lock -Algorithm SHA256
+          uv sync --all-extras --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv sync --project ../supra --all-extras --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv run --locked python -c "import sys, PySide6; print(sys.version); print(PySide6.__version__)"
+      - name: Run the Windows unit suite with matched ordering
+        env:
+          CBS_REPLICATION_SEED: ${{ matrix.seed }}
+          PYTHONFAULTHANDLER: '1'
+        run: |
+          uv run --locked pytest -q -r a tests/unit "--randomly-seed=$env:CBS_REPLICATION_SEED"
+          $rc = $LASTEXITCODE
+          Write-Host "CBS_PYTEST_EXIT=$rc"
+          exit $rc
