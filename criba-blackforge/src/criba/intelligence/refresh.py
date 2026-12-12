@@ -20,6 +20,8 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ..profile_paths import profile_root
+
 from .contracts import EvidenceDocument
 from .sources import build_sources, default_context
 from .sources.adapters import CrossrefSource, GitHubSource
@@ -39,11 +41,8 @@ def default_store() -> IntelligenceStore | None:
     Compartido por GUI, CLI, API y MCP para que el intérprete reciba
     evidencia local en todos los recorridos. None si no puede abrirse.
     """
-    import os
-    from pathlib import Path
-
     try:
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "CRIBA-Blackforge"
+        base = profile_root()
         base.mkdir(parents=True, exist_ok=True)
         return IntelligenceStore(base / "intelligence.sqlite3")
     except Exception:  # noqa: BLE001 — sin almacén, ejecución sin evidencia local
@@ -188,6 +187,7 @@ def refresh_sources(
             "nuevos": 0,
             "modificados": 0,
             "duplicados": 0,
+            "cache_conflicts": 0,
             "errores": 0,
             "errors": [],
             "offline_blocked": False,
@@ -313,7 +313,8 @@ def refresh_sources(
                     summary["offline_blocked"] |= "OFFLINE" in error.upper()
                 else:
                     summary["documents"] += len(result.documents)
-                    summary["cached_queries"] += int(bool(info.get("cache_hit")))
+                    cached = info.get("cache_hit") is True
+                    summary["cached_queries"] += int(cached)
                     summary["network_queries"] += int(event["http_requests"] > 0)
                     query_failed = False
                     for doc in result.documents:
@@ -321,15 +322,16 @@ def refresh_sources(
                             identity, fp = _doc_identity(doc), _doc_fingerprint(doc)
                             if doc.provenance and doc.provenance.retrieved_at:
                                 summary["retrieved_at"].append(doc.provenance.retrieved_at)
-                            if seen.get(identity) == fp:
+                            if not cached and seen.get(identity) == fp:
                                 summary["duplicados"] += 1
                                 continue
                             if run_store is not None:
-                                status = _persist(run_store, doc, fp)
+                                status = _persist(run_store, doc, fp, cached=cached)
                                 summary[status] += 1
                             else:
                                 summary["unpersisted_documents"] += 1
-                            seen[identity] = fp
+                            if not cached:
+                                seen[identity] = fp
                         except Exception as exc:  # noqa: BLE001 - failed storage is never counted as success
                             query_failed = True
                             summary["errores"] += 1
@@ -353,6 +355,7 @@ def refresh_sources(
                 "nuevos",
                 "modificados",
                 "duplicados",
+                "cache_conflicts",
                 "errores",
                 "http_requests",
                 "cached_queries",
@@ -403,11 +406,20 @@ def refresh_sources(
     return report
 
 
-def _persist(store: IntelligenceStore, doc: EvidenceDocument, fp: str) -> str:
+def _persist(
+    store: IntelligenceStore, doc: EvidenceDocument, fp: str, *, cached: bool = False,
+) -> str:
     """Guarda el documento clasificándolo nuevo/modificado/duplicado."""
     identity = _doc_identity(doc)
     unstable = "|id:" not in identity
     deterministic_id = "evidence_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    if cached:
+        return store.save_cached_document(
+            {**doc.to_dict(), "doc_id": deterministic_id if unstable else doc.doc_id,
+             "content_hash": fp},
+            fallback_id=deterministic_id,
+            legacy_url=doc.url if unstable else "",
+        )
     existing = (
         store.find_document_identity(doc.source_id, doc_id=doc.doc_id) if not unstable else None
     )
@@ -449,6 +461,8 @@ def format_report(report: dict[str, Any]) -> str:
         f"Nuevos: {t['nuevos']} · Modificados: {t['modificados']} · "
         f"Duplicados: {t['duplicados']} · Errores: {t['errores']}",
     ]
+    if t.get("cache_conflicts", 0):
+        lines.append(f"Versiones de caché no aplicadas: {t['cache_conflicts']}")
     for s in report["per_source"]:
         state = (
             f"{s['source_id']}: {s['documents']} docs "

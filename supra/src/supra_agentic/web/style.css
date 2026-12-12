@@ -110,7 +110,7 @@ body.dark-theme {
 /* Layout */
 .app-layout {
     display: grid;
-    grid-template-columns: 450px 1fr;
+    grid-template-columns: minmax(280px, 450px) minmax(0, 1fr);
     gap: 1.5rem;
     padding: 1.5rem 2rem;
     flex: 1;
@@ -438,4 +438,38 @@ textarea:focus, select:focus {
 
 .recent-item:hover {
     border-color: var(--accent-blue);
+}
+
+/* Current selection is distinct from keyboard focus; neither is an outcome. */
+.recent-item[aria-current="true"] {
+    border-color: var(--accent-teal);
+}
+
+button:focus-visible {
+    outline: 2px solid var(--accent-teal);
+    outline-offset: 3px;
+}
+
+.result-section, .audit-hash-chip {
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 1000px) {
+    .app-layout { grid-template-columns: minmax(0, 1fr); padding: 1rem; }
+    .top-bar, .system-status { flex-wrap: wrap; }
+}
+
+@media (max-width: 540px) {
+    .card { padding: .8rem; }
+    .card-header, .action-buttons, .form-row, .export-bar { flex-wrap: wrap; }
+}
+
+@media (max-width: 700px) {
+    .stage-stepper {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+        gap: .55rem;
+    }
+    .step-connector { display: none; }
+    .step-num { flex-shrink: 0; }
 }

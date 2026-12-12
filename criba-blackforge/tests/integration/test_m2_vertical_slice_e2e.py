@@ -50,11 +50,24 @@ pytest.importorskip("PySide6")
 # The SUPRA venv is a separate component environment; each side runs under the
 # interpreter that actually owns its package (measured: the SUPRA venv has no
 # PySide6, so importing its server from the CRIBA interpreter is not a test).
+# When the dedicated venv is absent, the CRIBA interpreter may still own the
+# SUPRA runtime dependencies (fastapi/uvicorn): the server still runs as its
+# own subprocess with SUPRA's PYTHONPATH, so verify it instead of skipping a
+# P0 slice.  A skip is only honest when the runtime really cannot start.
 SUPRA_PYTHON = Path(os.getenv("SUPRA_E2E_PYTHON") or (
     REPO.parent / "supra" / ".venv" / "Scripts" / "python.exe"
 ))
-if not SUPRA_PYTHON.is_file():  # pragma: no cover - environment guard
-    pytest.skip("SUPRA venv not present; the real component cannot be launched", allow_module_level=True)
+if not SUPRA_PYTHON.is_file():
+    import importlib.util
+
+    if (SUPRA_SRC / "supra_agentic").is_dir() and importlib.util.find_spec("uvicorn"):
+        SUPRA_PYTHON = Path(sys.executable)
+    else:  # pragma: no cover - environment guard
+        pytest.skip(
+            "SUPRA venv not present and the current interpreter lacks uvicorn; "
+            "the real component cannot be launched",
+            allow_module_level=True,
+        )
 
 # TemporaryDirectory objects must outlive the functions that create them: a
 # collected directory is deleted out from under the state singleton and every
@@ -85,32 +98,44 @@ class _RealSupra:
 
     def start(self) -> None:
         self.log_path.write_text("", encoding="utf-8")
-        handle = open(self.log_path, "a", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [str(SUPRA_PYTHON), "-m", "uvicorn", "supra_agentic.service:app",
-             "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "warning"],
-            cwd=str(REPO.parent / "supra"),
-            stdout=handle, stderr=subprocess.STDOUT,
-            env={
-                **os.environ,
-                "PYTHONPATH": str(SUPRA_SRC),
-                "SUPRA_STORAGE_DIR": str(self.storage),
-                "SUPRA_USE_MODEL": "false",
-            },
-        )
-        for _ in range(90):
-            try:
-                if httpx.get(f"{self.endpoint}/health", timeout=3.0).status_code == 200:
-                    return
-            except Exception:
-                pass
-            if self.proc.poll() is not None:
-                break
-            time.sleep(1.0)
-        raise AssertionError(
-            "el servidor SUPRA real no respondió /health: "
-            + self.log_path.read_text(encoding="utf-8")[-2000:]
-        )
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            self.proc = subprocess.Popen(
+                [str(SUPRA_PYTHON), "-m", "uvicorn", "supra_agentic.service:app",
+                 "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "warning"],
+                cwd=str(REPO.parent / "supra"),
+                stdout=handle, stderr=subprocess.STDOUT,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(SUPRA_SRC),
+                    "SUPRA_STORAGE_DIR": str(self.storage),
+                    "SUPRA_USE_MODEL": "false",
+                },
+            )
+        # Readiness wait, not a performance assertion: under a loaded machine
+        # (full suite in parallel) uvicorn can need more than 16 s to answer.
+        deadline = time.monotonic() + 30
+        try:
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    break
+                try:
+                    health = httpx.get(
+                        f"{self.endpoint}/health", timeout=1.0, trust_env=False
+                    )
+                    if health.status_code == 200 and health.json().get(
+                        "service"
+                    ) == "supra-agentic-taskmaster":
+                        return
+                except (httpx.RequestError, ValueError):
+                    pass
+                time.sleep(0.1)
+            raise AssertionError(
+                "el servidor SUPRA real no respondió /health: "
+                + self.log_path.read_text(encoding="utf-8")[-2000:]
+            )
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.proc is None:
@@ -120,10 +145,13 @@ class _RealSupra:
             self.proc.wait(timeout=20)
         except subprocess.TimeoutExpired:  # pragma: no cover - cleanup guard
             self.proc.kill()
+            self.proc.wait(timeout=5)
         self.proc = None
 
     def get_project(self, project_id: str) -> httpx.Response:
-        return httpx.get(f"{self.endpoint}/api/v1/projects/{project_id}", timeout=30.0)
+        return httpx.get(
+            f"{self.endpoint}/api/v1/projects/{project_id}", timeout=30.0, trust_env=False
+        )
 
 
 @dataclass
@@ -134,6 +162,7 @@ class _Slice:
     chip: str
     title: str
     server_before_restart: dict = field(default_factory=dict)
+    strict_before_restart: dict = field(default_factory=dict)
     # VISIBILIDAD real, no solo el texto. ``QLabel.text()`` devuelve el
     # contenido también de un widget oculto, asi que leer el texto no
     # acredita que el estado se viera. Sin estos dos campos, un chip escrito
@@ -266,6 +295,12 @@ def slice_result(qapp):
         response = supra.get_project(outcome.project_id)
         assert response.status_code == 200, response.text[:400]
         outcome.server_before_restart = response.json()
+        strict = httpx.get(
+            f"{supra.endpoint}/api/v1/projects/{outcome.project_id}",
+            params={"artifact_only": "true"}, timeout=30.0, trust_env=False,
+        )
+        assert strict.status_code == 200, strict.text[:400]
+        outcome.strict_before_restart = strict.json()
 
         # 4) persistence, measured: kill the process and read the state back
         supra.stop()
@@ -292,7 +327,9 @@ def test_slice_reads_real_state_back_into_the_interface(slice_result: _Slice) ->
     assert dossier["estado"] == "SUPRA_EJECUCION_PENDIENTE"
     assert prueba["estado_prueba"] == "NO_EJECUTADA"
 
-    assert "IN_PROCESS_MEMORY_CACHE" in slice_result.summary, slice_result.summary
+    assert "PERSISTED_STATE" in slice_result.summary, slice_result.summary
+    assert "verificada desde el artefacto" in slice_result.summary, slice_result.summary
+    assert "IN_PROCESS_MEMORY_CACHE" not in slice_result.summary
     assert "NO CONFIRMADA" not in slice_result.summary
     assert slice_result.project_id.startswith("astram2"), slice_result.project_id
     assert "SUPRA" in slice_result.chip
@@ -320,25 +357,20 @@ def test_real_state_is_actually_visible_not_just_written(slice_result: _Slice) -
 
 
 def test_slice_reads_real_state_back_into_the_interface_persisted(slice_result: _Slice) -> None:
-    """What the interface claims must be what the server actually persisted.
-
-    M3: this read happens in the same process that just wrote the project, so
-    the server answers from its in-process cache. It used to label that answer
-    ``PERSISTED_STATE`` anyway; it now declares the cache and separately reports
-    that the durable copy still matches. The receipt assertions below are the
-    original point of the test and are unchanged.
-    """
+    """Compare independent cache and strict reads; F57 UI uses the latter."""
     dossier = slice_result.dossier
-    body = slice_result.server_before_restart
+    cache = slice_result.server_before_restart
+    body = slice_result.strict_before_restart
+    assert cache["status_source"] == "IN_PROCESS_MEMORY_CACHE"
+    assert cache["persisted_artifact_status"] == "MATCHES_CACHE"
+    assert body["status_source"] == "PERSISTED_STATE"
+    assert body["persisted_artifact_status"] == "VERIFIED_FROM_ARTIFACT"
+    assert body["artifact_read_contract"] == "supra-artifact-read/1"
+    assert body["posture"] == cache["posture"]
     assert str(body["status"]) in slice_result.summary
     assert str(body["stage"]) in slice_result.summary
-    assert body["status_source"] == "IN_PROCESS_MEMORY_CACHE", body["status_source"]
-    assert body["persisted_artifact_status"] == "MATCHES_CACHE", (
-        body["persisted_artifact_status"]
-    )
-    # The interface must not label a cache hit as persisted state either.
-    assert "leído del estado persistido" not in slice_result.summary, slice_result.summary
-    assert "caché del proceso SUPRA" in slice_result.summary, slice_result.summary
+    assert "estado persistido" in slice_result.summary, slice_result.summary
+    assert "caché del proceso SUPRA" not in slice_result.summary
     receipt = body["posture"]["criba_dossier_receipt"]
     assert receipt["criba_dossier_id"] == dossier["dossier_id"]
     assert receipt["execution_status"] == "NOT_EXECUTED"
@@ -378,7 +410,7 @@ def test_slice_fails_closed_when_supra_is_unreachable(qapp, tmp_path, monkeypatc
     """No SUPRA means "not confirmed", never a fabricated success."""
     monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "no-local-model.json"))
     dead_port = _free_port()
-    os.environ["SUPRA_ENDPOINT"] = f"http://127.0.0.1:{dead_port}"
+    monkeypatch.setenv("SUPRA_ENDPOINT", f"http://127.0.0.1:{dead_port}")
     from criba.ui import actions
     from shadow_window import ShadowWindow
 
@@ -417,17 +449,24 @@ def QTestClick(window, qapp) -> None:  # noqa: N802 - test helper, not an API
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("SUPRA_TIMEOUT_SECONDS", "5")
         QTest.mouseClick(window.right_panel.supra_e2e, Qt.MouseButton.LeftButton)
+        assert getattr(window, "_supra_vertical_running", False), (
+            "La interfaz no admitió el click: " + window.errorBannerText.text()
+        )
+
+        def complete() -> bool:
+            return not window._live_workers and not window._supra_vertical_running
+
         loop = QEventLoop()
         timer = QTimer()
-        timer.timeout.connect(lambda: loop.quit() if not window._live_workers else None)
+        timer.timeout.connect(lambda: loop.quit() if complete() else None)
         timer.start(20)
         QTimer.singleShot(30_000, loop.quit)
         try:
-            if window._live_workers:
+            if not complete():
                 loop.exec()
         finally:
             timer.stop()
-        assert not window._live_workers, "Local SUPRA callback exceeded its 30s test budget"
+        assert complete(), "Local SUPRA callback exceeded its 30s test budget"
         qapp.processEvents()
 
 
@@ -457,7 +496,7 @@ def test_displayed_interpretation_crosses_real_button_tcp_and_restart(qapp, monk
         window.header.problem_input.setText(query)
         window.header.problem_input.returnPressed.emit()
         window.packet = actions.activate(query)
-        window.invent_sheet = {"query": query, "entries": entries}
+        window.invent_sheet = {"run_id": "1" * 32, "query": query, "entries": entries}
         window.candidates.set_interpreter_entries(entries)
         window.candidates.interpreter_next.click()
         qapp.processEvents()

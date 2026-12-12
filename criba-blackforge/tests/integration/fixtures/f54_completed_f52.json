@@ -1,0 +1,291 @@
+{
+  "status": "success",
+  "status_scope": "WORKFLOW_EXECUTION_ONLY",
+  "completion_status": "COMPLETED",
+  "workflow_status": "COMPLETED",
+  "verification_status": "PASS",
+  "verification_scope": "TEXTUAL_STRATEGY_COVERAGE",
+  "scientific_status": "NOT_VALIDATED",
+  "secure_sandbox_status": "RESTRICTED_BOUND_PASS_NOT_ISOLATED",
+  "criba_planning_receipt_status": "NOT_APPLICABLE",
+  "criba_mechanism_execution_status": "NOT_APPLICABLE",
+  "idempotent_replay": false,
+  "project_id": "project",
+  "stage": "COMPLETED",
+  "posture": {
+    "project_id": "project",
+    "objective": "fixture objective",
+    "stage": "COMPLETED",
+    "created_at": 1795851067.2223928,
+    "updated_at": 1795851067.2310305,
+    "criba_dossier_receipt": null,
+    "decomposition": {
+      "domain": "fixture",
+      "core_objective": "fixture objective",
+      "invariants": [
+        "rollback"
+      ],
+      "mutable_assumptions": [],
+      "risk_factors": [],
+      "subtasks": [],
+      "timestamp": 1795851067.2238414
+    },
+    "candidates": [
+      {
+        "candidate_id": "candidate",
+        "pathway_name": "fixture",
+        "paradigm_type": "CONSERVATIVE",
+        "hypothesis": "rollback",
+        "action_plan": [
+          "rollback"
+        ],
+        "divergence_score": 0.5,
+        "feasibility_score": 0.5,
+        "is_selected": true
+      }
+    ],
+    "selected_candidate": {
+      "candidate_id": "candidate",
+      "pathway_name": "fixture",
+      "paradigm_type": "CONSERVATIVE",
+      "hypothesis": "rollback",
+      "action_plan": [
+        "rollback"
+      ],
+      "divergence_score": 0.5,
+      "feasibility_score": 0.5,
+      "is_selected": true
+    },
+    "verification": {
+      "report_id": "rep-198755",
+      "candidate_id": "candidate",
+      "invariants_preserved": true,
+      "invariants_checked": [
+        "rollback"
+      ],
+      "vulnerabilities_detected": [],
+      "confidence_score": 1.0,
+      "verdict": "PASS",
+      "verification_scope": "TEXTUAL_STRATEGY_COVERAGE",
+      "measurement_kind": "HEURISTIC_COVERAGE",
+      "confidence_semantics": "FRACTION_OF_DECLARED_INVARIANTS_WITH_HEURISTIC_PASS",
+      "rationale": "Evidencia ejecutada sobre 'fixture': 1/1 invariantes con prueba PASS, 0 FAIL, 0 NOT_EVALUATED.",
+      "evidence": [
+        {
+          "invariant": "rollback",
+          "status": "PASS",
+          "test": "el plan/hipótesis del candidato cubre 'rollback'",
+          "counterexample": "",
+          "evidence_type": "TEXTUAL_COVERAGE_HEURISTIC"
+        }
+      ],
+      "timestamp": 1795851067.2260056
+    },
+    "restricted_execution_results": [
+      {
+        "execution_id": "exec-3a560b",
+        "attempt_id": "attempt-54e8978aa17e40a1a1d02088d004ac60",
+        "attempt_generation": 1,
+        "execution_semantics_version": 2,
+        "candidate_id": "candidate",
+        "mechanism_version": "sha256:575b9ea595adea5706d4ce883d87b15d6950aacdaf731f8c97484481e61fef3c",
+        "claim_id": "claim-da25480fb483e6ce3d30f1a1",
+        "protocol_version": "sha256:bb4043f5122d6d73211a601e48c6f6485d8c4307657675dd228265320b9812de",
+        "observed_result": "PASS",
+        "action_type": "TRUSTED_RESTRICTED_PYTHON",
+        "passed": true,
+        "output_log": "Restricted internal execution passed 1/1 iterations in 0.23ms.",
+        "error_type": null,
+        "duration_ms": 0.23,
+        "side_effects_contained": false,
+        "execution_classification": "RESTRICTED_EXECUTION",
+        "result_scope": "RESTRICTED_EXECUTION_ONLY",
+        "scientific_validation": false,
+        "process_isolated": false,
+        "secure_for_untrusted_code": false,
+        "identity_bound": true,
+        "timestamp": 1795851067.229205
+      }
+    ],
+    "restricted_execution_generation": 1,
+    "restricted_execution_attempt_id": "attempt-54e8978aa17e40a1a1d02088d004ac60",
+    "checkpoints": [
+      {
+        "checkpoint_id": "chk-dc9fb1",
+        "stage": "RECEIVED",
+        "title": "Project Initialized",
+        "evidence_summary": "Objective registered: 'fixture objective...'",
+        "actor": "system:session_manager",
+        "timestamp": 1795851067.2224305
+      },
+      {
+        "checkpoint_id": "chk-613a22",
+        "stage": "STRUCTURED",
+        "title": "Objective Structured",
+        "evidence_summary": "Decomposed into 1 invariants, 0 mutable assumptions, and 0 subtasks.",
+        "actor": "agent:supra:decompose",
+        "timestamp": 1795851067.2241008
+      },
+      {
+        "checkpoint_id": "chk-e05009",
+        "stage": "STRATIFIED",
+        "title": "Strategies Synthesized",
+        "evidence_summary": "Generated 1 strategic candidates. Selected primary pathway: 'fixture'.",
+        "actor": "agent:supra:strategy",
+        "timestamp": 1795851067.2251093
+      },
+      {
+        "checkpoint_id": "chk-ae1ce1",
+        "stage": "STRATIFIED",
+        "title": "Strategy Coverage Evaluated",
+        "evidence_summary": "Coverage verdict: PASS; coverage fraction: 1.00; scope: TEXTUAL_STRATEGY_COVERAGE; not deployed-system or scientific validation.",
+        "actor": "agent:supra:verifier",
+        "timestamp": 1795851067.2262435
+      },
+      {
+        "checkpoint_id": "chk-2ea3e3",
+        "stage": "RESTRICTED_EXECUTION_VERIFIED",
+        "title": "Trusted Restricted Execution",
+        "evidence_summary": "Executed TRUSTED_RESTRICTED_PYTHON in 0.2ms. Passed: True. Identity bound: True. Process isolated: False. Scientific validation: False.",
+        "actor": "agent:supra:restricted-executor",
+        "timestamp": 1795851067.2295454
+      },
+      {
+        "checkpoint_id": "chk-3a5009",
+        "stage": "COMPLETED",
+        "title": "Taskmaster Workflow Complete",
+        "evidence_summary": "Workflow completed. Verification status: PASS. Restricted execution status: BOUND_PASS. Scientific validation: NOT_CLAIMED.",
+        "actor": "agent:supra:coordinator",
+        "timestamp": 1795851067.2310438
+      }
+    ],
+    "final_output": {
+      "audit_sha256": "3f009223b372b751a36a3b0a355c4de2c698cbca150d88530d64655ffb6356f5",
+      "checkpoints_count": 6,
+      "derived_execution_state_revalidated": true,
+      "discriminant_protocol_status": "NOT_ESTABLISHED",
+      "domain": "fixture",
+      "evaluator_controls": {
+        "blinding": false,
+        "disagreement_analysis": false,
+        "negative_controls": false,
+        "positive_controls": false,
+        "strong_scientific_claims_supported": false
+      },
+      "evidence_provenance": {
+        "restricted_execution_ids": [
+          "exec-3a560b"
+        ],
+        "scope": "SUPRA_WORKFLOW_TELEMETRY",
+        "transformation": "record_checkpoint_payload_v2",
+        "verification_report_id": "rep-198755"
+      },
+      "h0_evaluation_status": "NOT_EVALUATED",
+      "independent_confirmation_status": "NOT_ESTABLISHED",
+      "integrity_semantics": "SHA256_OF_SERIALIZED_PAYLOAD_NOT_TRUTH",
+      "learning_update_status": "NOT_APPLICABLE",
+      "null_hypothesis_h0": "H0: The autonomous architecture 'fixture' fails to outperform standard baseline under stress or introduces uncontained side-effects.",
+      "objective": "fixture objective",
+      "opportunity_accounting": {
+        "budget_complete": false,
+        "candidate_opportunities": 1,
+        "provider_generation_calls": null,
+        "provider_generation_calls_authoritative": false,
+        "restricted_execution_attempts": 1,
+        "scope": "SUPRA_WORKFLOW_LOCAL_ACCOUNTING",
+        "selected_candidates": 1,
+        "selection_opportunities": 1,
+        "verification_reports": 1
+      },
+      "project_id": "project",
+      "reproducibility_dependencies": {
+        "closure_complete": false,
+        "known_unclosed_dependencies": [
+          "code_version",
+          "python_runtime",
+          "provider_model_and_config_when_used",
+          "external_environment_state"
+        ],
+        "provider_metadata_present": false,
+        "restricted_protocol_version": "sha256:bb4043f5122d6d73211a601e48c6f6485d8c4307657675dd228265320b9812de",
+        "selected_candidate_id": "candidate"
+      },
+      "restricted_execution_identity_bound": true,
+      "restricted_execution_status": "BOUND_PASS",
+      "scientific_status": "NOT_VALIDATED",
+      "selected_strategy": "fixture",
+      "summary": "Summary",
+      "timestamp": 1795851067.2305207,
+      "title": "Title",
+      "verification_measurement_kind": "HEURISTIC_COVERAGE",
+      "verification_scope": "TEXTUAL_STRATEGY_COVERAGE",
+      "verification_verdict": "PASS",
+      "workflow_status": "COMPLETED"
+    },
+    "final_output_original": {
+      "audit_sha256": "3f009223b372b751a36a3b0a355c4de2c698cbca150d88530d64655ffb6356f5",
+      "checkpoints_count": 6,
+      "derived_execution_state_revalidated": true,
+      "discriminant_protocol_status": "NOT_ESTABLISHED",
+      "domain": "fixture",
+      "evaluator_controls": {
+        "blinding": false,
+        "disagreement_analysis": false,
+        "negative_controls": false,
+        "positive_controls": false,
+        "strong_scientific_claims_supported": false
+      },
+      "evidence_provenance": {
+        "restricted_execution_ids": [
+          "exec-3a560b"
+        ],
+        "scope": "SUPRA_WORKFLOW_TELEMETRY",
+        "transformation": "record_checkpoint_payload_v2",
+        "verification_report_id": "rep-198755"
+      },
+      "h0_evaluation_status": "NOT_EVALUATED",
+      "independent_confirmation_status": "NOT_ESTABLISHED",
+      "integrity_semantics": "SHA256_OF_SERIALIZED_PAYLOAD_NOT_TRUTH",
+      "learning_update_status": "NOT_APPLICABLE",
+      "null_hypothesis_h0": "H0: The autonomous architecture 'fixture' fails to outperform standard baseline under stress or introduces uncontained side-effects.",
+      "objective": "fixture objective",
+      "opportunity_accounting": {
+        "budget_complete": false,
+        "candidate_opportunities": 1,
+        "provider_generation_calls": null,
+        "provider_generation_calls_authoritative": false,
+        "restricted_execution_attempts": 1,
+        "scope": "SUPRA_WORKFLOW_LOCAL_ACCOUNTING",
+        "selected_candidates": 1,
+        "selection_opportunities": 1,
+        "verification_reports": 1
+      },
+      "project_id": "project",
+      "reproducibility_dependencies": {
+        "closure_complete": false,
+        "known_unclosed_dependencies": [
+          "code_version",
+          "python_runtime",
+          "provider_model_and_config_when_used",
+          "external_environment_state"
+        ],
+        "provider_metadata_present": false,
+        "restricted_protocol_version": "sha256:bb4043f5122d6d73211a601e48c6f6485d8c4307657675dd228265320b9812de",
+        "selected_candidate_id": "candidate"
+      },
+      "restricted_execution_identity_bound": true,
+      "restricted_execution_status": "BOUND_PASS",
+      "scientific_status": "NOT_VALIDATED",
+      "selected_strategy": "fixture",
+      "summary": "Summary",
+      "timestamp": 1795851067.2305207,
+      "title": "Title",
+      "verification_measurement_kind": "HEURISTIC_COVERAGE",
+      "verification_scope": "TEXTUAL_STRATEGY_COVERAGE",
+      "verification_verdict": "PASS",
+      "workflow_status": "COMPLETED"
+    },
+    "final_output_integrity_status": "MATCHES_ORIGINAL",
+    "error_message": null
+  }
+}

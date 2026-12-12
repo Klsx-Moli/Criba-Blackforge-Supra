@@ -63,10 +63,10 @@ def _lookup_payload(receipt: dict) -> dict:
         "idempotent_replay": False,
         "status_source": "PERSISTED_STATE",
         "persisted_artifact_status": "VERIFIED_FROM_ARTIFACT",
-        "project_id": "astram2-ef05",
+        "project_id": "ef05-project",
         "stage": "BLOCKED",
         "posture": {
-            "project_id": "astram2-ef05",
+            "project_id": "ef05-project",
             "stage": "BLOCKED",
             "final_output": None,
             "error_message": None,
@@ -189,4 +189,15 @@ def test_read_still_rejects_a_receipt_promoted_to_execution() -> None:
     promoted = {**BASE_RECEIPT, "execution_status": "EXECUTED"}
     with _client(promoted) as client:
         with pytest.raises(SupraClientError, match="violated response contract"):
+            client.get_project("ef05-project")
+
+
+def test_read_rejects_receipt_from_a_different_project() -> None:
+    payload = _lookup_payload(dict(BASE_RECEIPT))
+    payload["project_id"] = payload["posture"]["project_id"] = "foreign-project"
+    with SupraClient(
+        SupraClientConfig(endpoint="https://supra.ef05.invalid", timeout=2),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload)),
+    ) as client:
+        with pytest.raises(SupraClientError, match="different project"):
             client.get_project("ef05-project")

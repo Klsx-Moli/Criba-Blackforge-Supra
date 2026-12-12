@@ -29,15 +29,22 @@ def test_bundle_root_y_data_root_son_rutas_validas(tmp_path, monkeypatch):
     assert dr.is_dir()
 
 
-def test_wire_import_paths_es_idempotente():
-    """Llamar dos veces wire_import_paths no duplica ni rompe sys.path."""
+def test_wire_import_paths_es_idempotente(tmp_path, monkeypatch):
+    """Only launcher-added paths must be unique; unrelated duplicates may preexist."""
+    root = tmp_path / "bundle"
+    expected = [root, root / "src", root / "shadow_ui", root / "supra_src"]
+    for directory in expected:
+        directory.mkdir(parents=True, exist_ok=True)
+    marker = str(tmp_path / "unrelated")
+    monkeypatch.setattr(m, "bundle_root", lambda: root)
+    monkeypatch.setattr(sys, "path", [marker, marker])
     m.wire_import_paths()
+    first = list(sys.path)
+    assert first.count(marker) == 2
+    for directory in expected:
+        assert first.count(str(directory)) == 1
     m.wire_import_paths()
-    after = sys.path
-    # No debe haber duplicados nuevos masivos (idempotencia).
-    assert after.count(after[-1]) == 1 if after else True
-    # src y bundle siguen presentes.
-    assert any("src" in p for p in after)
+    assert sys.path == first
 
 
 def test_pid_lock_single_instance(tmp_path):

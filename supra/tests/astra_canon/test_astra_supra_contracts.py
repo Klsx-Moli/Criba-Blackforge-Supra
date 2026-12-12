@@ -169,6 +169,7 @@ def test_astra_completion_gate_rechecks_verification_candidate_binding_after_rel
         StrategyCandidate,
         VerificationReport,
         candidate_execution_identity,
+        current_authoritative_execution,
     )
     from supra_agentic.state import ProjectStateManager
 
@@ -181,11 +182,14 @@ def test_astra_completion_gate_rechecks_verification_candidate_binding_after_rel
     p = sm.add_candidates(p.project_id, [selected], select_best=True)
     assert p.selected_candidate is not None
     identity = candidate_execution_identity(p.selected_candidate)
+    attempt_id, generation = sm.issue_restricted_execution_attempt(p.project_id)
     sm.record_restricted_execution(p.project_id, RestrictedExecutionResult(
-        execution_id="exec-real", execution_semantics_version=2, **identity,
+        execution_id="exec-real", attempt_id=attempt_id, attempt_generation=generation,
+        execution_semantics_version=2, **identity,
         protocol_version="sha256:" + "1" * 64, action_type="sentinel", passed=True,
         output_log="bound", duration_ms=1.0, identity_bound=True,
     ))
+    assert current_authoritative_execution(sm.get_project(p.project_id)).identity_bound is True
     # Simulate parseable persisted tampering that survived as a non-completed posture.
     p = sm._get_required_project(p.project_id)
     p.verification = VerificationReport(candidate_id="cand-forged", verdict="PASS")
@@ -193,8 +197,13 @@ def test_astra_completion_gate_rechecks_verification_candidate_binding_after_rel
     sm._projects.clear()
     reloaded = sm.get_project(p.project_id)
     assert reloaded is not None
-    assert reloaded.verification is not None
-    assert reloaded.verification.candidate_id == "cand-forged"
+    # Invalid reports remain observable without authorizing the current revision.
+    assert reloaded.verification is None
+    assert reloaded.verification_observation is not None
+    assert reloaded.verification_observation.candidate_id == "cand-forged"
+    assert reloaded.verification_observation.verdict == "PASS"
+    assert current_authoritative_execution(reloaded).identity_bound is True
+    assert reloaded.stage is not TaskmasterStage.COMPLETED
     with pytest.raises(ValueError, match="completion gate"):
         sm.complete_project(p.project_id, {"workflow_status": "COMPLETED"})
 
@@ -248,6 +257,7 @@ def test_astra_consumers_use_current_attempt_not_last_historical_arrival(tmp_pat
         RestrictedExecutionResult,
         StrategyCandidate,
         VerificationReport,
+        bind_verification_report,
         candidate_execution_identity,
     )
     from supra_agentic.service import _project_execution_payload
@@ -261,7 +271,13 @@ def test_astra_consumers_use_current_attempt_not_last_historical_arrival(tmp_pat
     )
     selected = sm.add_candidates(p.project_id, [candidate], select_best=True).selected_candidate
     identity = candidate_execution_identity(selected)
-    sm.record_verification(p.project_id, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"))
+    # This fixture supplies synthetic coverage telemetry, not scientific proof.
+    # Commit the report against the same captured revision, not a bare candidate ID.
+    snapshot, token = sm.get_project_snapshot(p.project_id)
+    report = bind_verification_report(
+        snapshot, VerificationReport(candidate_id=selected.candidate_id, verdict="PASS"),
+    )
+    sm.record_verification(p.project_id, report, expected_snapshot=token)
     old_id, old_gen = sm.issue_restricted_execution_attempt(p.project_id)
     current_id, current_gen = sm.issue_restricted_execution_attempt(p.project_id)
     current = RestrictedExecutionResult(

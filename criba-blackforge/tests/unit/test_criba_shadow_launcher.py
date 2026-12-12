@@ -183,9 +183,10 @@ def test_real_server_starts_without_a_console(launcher, tmp_path):
         sys.stdout = None
         sys.stderr = None
         server = launcher.SupraServer(
-            "http://127.0.0.1:8765", tmp_path / "state", tmp_path / "sin-consola-real.log")
+            f"http://127.0.0.1:{launcher.free_port()}", tmp_path / "state", tmp_path / "sin-consola-real.log")
         ok, info = server.start(wait_s=90.0)
         assert ok, info
+        assert server._thread is not None, "la prueba no puede tomar prestado SUPRA"
         assert os.environ["SUPRA_ENDPOINT"] == info, (
             "el SupraClient debe recibir el endpoint real, incluido un puerto alternativo"
         )
@@ -436,17 +437,18 @@ def test_supra_serves_health_and_stops_cleanly(launcher, tmp_path):
     """
     root = launcher.data_root()
     server = launcher.SupraServer(
-        "http://127.0.0.1:8765", root / "supra_state", tmp_path / "supra.log"
+        f"http://127.0.0.1:{launcher.free_port()}", root / "supra_state", tmp_path / "supra.log"
     )
 
     ok, info = server.start(wait_s=90.0)
     assert ok, info
+    assert server._thread is not None, "la prueba no puede tomar prestado SUPRA"
     try:
         with urllib.request.urlopen(f"{info}/health", timeout=10) as response:
             body = json.loads(response.read().decode())
         assert body.get("status") == "healthy"
     finally:
-        server.stop()
+        assert server.stop(), "el hilo propietario no terminó"
 
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -484,19 +486,28 @@ def test_start_does_not_reuse_an_occupied_port(launcher, tmp_path):
         holder.close()
 
 
-def test_failure_reports_the_real_reason_not_a_generic_message(launcher, tmp_path):
-    """Un arranque fallido dice la causa; no dice 'error de conexion'."""
+def test_failure_reports_the_real_reason_not_a_generic_message(launcher, tmp_path, monkeypatch):
+    """Un arranque fallido dice la causa y no deja un listener de diagnóstico."""
+    import uvicorn
+
+    def broken_run(self, sockets=None):
+        raise RuntimeError("fallo sintético en el servidor")
+
+    monkeypatch.setattr(uvicorn.Server, "run", broken_run)
     root = launcher.data_root()
     server = launcher.SupraServer(
-        "http://127.0.0.1:8765", root / "supra_state", tmp_path / "vacio.log"
+        f"http://127.0.0.1:{launcher.free_port()}", root / "supra_state", tmp_path / "vacio.log"
     )
     server.log_path.write_text("Traceback: import fallo real\n", encoding="utf-8")
-    server.start(wait_s=1.0)
-
-    reason = server._why_not()
-    assert "no respondio /health" in reason
-    assert "import fallo real" in reason, "el motivo real debe llegar al usuario"
-    assert "error de conexion" not in reason.lower()
+    try:
+        ok, reason = server.start(wait_s=2.0)
+        assert not ok
+        assert "no respondio /health" in reason
+        assert "RuntimeError" in reason
+        assert "import fallo real" in reason, "el motivo real debe llegar al usuario"
+        assert "error de conexion" not in reason.lower()
+    finally:
+        assert server.stop()
 
 
 def test_repeated_start_preserves_owned_server(launcher, tmp_path, monkeypatch):

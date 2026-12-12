@@ -218,33 +218,25 @@ def test_shadow_expone_selector_real_y_salidas_copiables(qapp, tmp_path, monkeyp
     win = ShadowWindow(database=str(tmp_path / "shadow.sqlite3"))
     try:
         selector = win.topcards.interpreter_selector
-        from criba.interprete.seleccion import BACKEND_LOCAL, FREE_MODELS
+        from criba.interprete.seleccion import BACKEND_LOCAL
 
-        # El modelo externo configurado primero; luego los modelos gratuitos
-        # del proxy; "Cargar modelo" (local) al final.
-        assert selector.count() == 2 + len(FREE_MODELS)
-        assert selector.itemData(0) == "openai_compatible"
-        assert "Nous/Hermes" in selector.itemText(0)
-        from criba.interprete.openai_compatible import OpenAICompatibleInterpreter
-
-        assert OpenAICompatibleInterpreter().model in selector.itemText(0)
-        # Cada modelo free lleva (backend, model) con su id real del catálogo.
-        for offset, (model_id, label) in enumerate(FREE_MODELS, start=1):
-            data = selector.itemData(offset)
-            assert isinstance(data, tuple) and data[0] == "openai_compatible"
-            assert data[1] == model_id
-            assert label in selector.itemText(offset)
-            assert "free" in selector.itemText(offset)
-        # La entrada local sigue siendo la última y no es remota.
+        # No se anuncian modelos libres obsoletos ni se inicia un intérprete.
+        assert selector.count() == 8
+        assert selector.currentData() is None
+        assert selector.itemText(0) == "Sin modelo seleccionado"
+        assert [selector.itemData(i) for i in range(1, 7)] == [
+            "source:hermes-free", "source:hermes", "source:opencode",
+            "source:opencode-free", "source:openrouter", "source:ollama",
+        ]
         local_index = selector.count() - 1
         assert selector.itemData(local_index) == BACKEND_LOCAL
-        assert selector.itemText(local_index) == "Cargar modelo"
+        assert "GGUF" in selector.itemText(local_index)
         from PySide6.QtCore import Qt
 
         assert selector.itemData(local_index, Qt.ItemDataRole.ToolTipRole) == actions._t(
             "shadow.interpreter.local"
         )
-        assert "al generar" in win.topcards.interpreter_status.text().lower()
+        assert "elige" in win.topcards.interpreter_status.text().lower()
         for widget in (
             win.candidates.raw_output,
             win.candidates.interpretation_output,
@@ -693,19 +685,30 @@ def test_post_get_y_dossier_se_renderizan_separados_en_shadow(qapp, tmp_path):
     dossier = {"dossier_id": "dossier-real-1", "mecanismo": "m real"}
     report = {
         "dossiers": [dossier],
+        "batch_id": "batch-render",
+        "journal_recorded": True,
         "runs": [
             {
                 "dossier_id": "dossier-real-1",
                 "project_id": "proj-real-1",
                 "completion_status": "BLOCKED",
+                "scientific_status": "NOT_VALIDATED",
                 "secure_sandbox_status": "RESTRICTED_BOUND_PASS_NOT_ISOLATED",
                 "criba_mechanism_execution_status": "NOT_EXECUTED",
                 "read": actions._supra_lookup_read(_lookup_falso()),
             }
         ],
     }
-    win.invent_sheet = {"query": "q", "entries": []}
+    report["runs"][0]["read"]["receipt"].update(
+        mechanism_version="sha256:" + "a" * 64,
+        protocol_version="sha256:" + "b" * 64,
+    )
+    win.invent_sheet = {"query": "q", "entries": [],
+                        "dossiers": ["dossier-real-1"],
+                        "dossier_batch_id": "batch-render"}
     try:
+        actions._on_supra_dossiers_done(win, {**report, "journal_recorded": False})
+        assert win.candidates.supra_output.toPlainText() == ""
         actions._on_supra_dossiers_done(win, report)
         assert "dossier-real-1" in win.candidates.dossier_output.toPlainText()
         supra_text = win.candidates.supra_output.toPlainText()
@@ -756,7 +759,7 @@ def test_reapertura_recupera_ultimo_get_y_dossier_local(monkeypatch, tmp_path):
 
         def list_projects(self, *, limit: int):
             assert limit == 20
-            return SimpleNamespace(projects=[{"project_id": "proj-reopen-1"}])
+            return SimpleNamespace(projects=[{"project_id": "proj-reopen-1"}], storage_errors=[])
 
         def get_project(self, project_id: str):
             assert project_id == "proj-reopen-1"

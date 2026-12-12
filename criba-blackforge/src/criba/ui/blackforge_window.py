@@ -7,6 +7,7 @@ Engine/catalog behaviour remains local and deterministic.
 
 from __future__ import annotations
 
+import math
 import random
 from datetime import datetime
 from typing import Any
@@ -75,22 +76,27 @@ def _catalog_snapshot() -> dict[str, Any]:
     }
 
 
-def _risk_text(value: str) -> str:
-    key = (value or "medium").lower()
+def _risk_text(value: object) -> str:
+    key = value.strip().casefold() if isinstance(value, str) else ""
     if key in {"high", "medium_high", "critical"}:
         return "Alto"
-    if key in {"low"}:
+    if key == "low":
         return "Bajo"
-    return "Medio"
+    if key in {"medium", "moderate"}:
+        return "Medio"
+    return "No evaluado"
 
 
-def _novelty_text(value: float) -> str:
-    score = float(value or 0)
-    if score >= 17:
+def _novelty_text(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "Sin dato"
+    if not math.isfinite(value) or not 0 <= value <= 20:
+        return "Sin dato"
+    if value >= 17:
         return "Muy alta"
-    if score >= 13:
+    if value >= 13:
         return "Alta"
-    return "Media"
+    return "Baja" if value == 0 else "Media"
 
 
 def _priority_text(value: str) -> str:
@@ -173,7 +179,7 @@ class PillDelegate(QStyledItemDelegate):
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         lowered = text.casefold()
         if index.column() == 4:
-            fg, bg = QColor("#41D77A"), QColor(11, 61, 34, 205)
+            fg, bg = QColor("#C8CDD0"), QColor(39, 45, 49, 210)
         elif "crítica" in lowered or "alto" in lowered:
             fg, bg = QColor("#FF6B4A"), QColor(70, 25, 20, 210)
         elif "alta" in lowered or "medio" in lowered:
@@ -414,10 +420,11 @@ class ForgeNavButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(68)
         self.setObjectName("bfNavButton")
+        self.setAccessibleName(text)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(22, 0, 16, 0)
         layout.setSpacing(18)
-        self.icon = LineIcon(kind, 29)
+        self._line_icon = LineIcon(kind, 29)
         self.label = QLabel(text.upper())
         self.label.setObjectName("bfNavLabel")
         nav_font = QFont("Segoe UI")
@@ -425,13 +432,13 @@ class ForgeNavButton(QPushButton):
         nav_font.setWeight(QFont.Weight.Normal)
         nav_font.setStretch(96)
         self.label.setFont(nav_font)
-        layout.addWidget(self.icon)
+        layout.addWidget(self._line_icon)
         layout.addWidget(self.label, 1)
         self.toggled.connect(self._sync_state)
         self._sync_state(False)
 
     def _sync_state(self, active: bool) -> None:
-        self.icon.set_active(active)
+        self._line_icon.set_active(active)
         color = "#FF6A00" if active else "#C8C9C8"
         self.label.setStyleSheet(f"color:{color}; background:transparent;")
 
@@ -451,7 +458,7 @@ class ModeCard(QPushButton):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 10, 8, 10)
         layout.setSpacing(7)
-        self.icon = LineIcon(icon, 38)
+        self._line_icon = LineIcon(icon, 38)
         self.title_label = QLabel(title)
         self.title_label.setObjectName("bfModeTitle")
         title_font = QFont("Segoe UI")
@@ -478,10 +485,10 @@ class ModeCard(QPushButton):
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding
         )
         self.description_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self._line_icon, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.title_label)
         layout.addWidget(self.description_label, 1)
-        self.toggled.connect(self.icon.set_active)
+        self.toggled.connect(self._line_icon.set_active)
 
 
 class HeroCanvas(QWidget):
@@ -625,7 +632,12 @@ class BlackforgeWindow(QMainWindow):
         self._store: Any = None
         self.tokens: Tokens = load_tokens(DATA_ROOT / "theme_blackforge.json")
         self.t = self.tokens
-        self.snapshot = _catalog_snapshot()
+        self._catalog_unavailable = False
+        try:
+            self.snapshot = _catalog_snapshot()
+        except (OSError, ValueError):
+            self.snapshot = {"records": 0, "families": 0, "top": []}
+            self._catalog_unavailable = True
         self.mode = "optimized"
         self.initial_query = query.strip()
         self._lottery_engine: Any = None
@@ -687,6 +699,7 @@ class BlackforgeWindow(QMainWindow):
         content_layout.addWidget(center, 1)
 
         right_scroll = QScrollArea()
+        self.right_scroll = right_scroll
         right_scroll.setObjectName("bfRightScroll")
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -715,6 +728,10 @@ class BlackforgeWindow(QMainWindow):
             button.clicked.connect(
                 lambda checked=False, selected=key: self._select_navigation(selected)
             )
+            if key == "workbench":
+                button.setEnabled(False)
+                button.setToolTip("No disponible desde este panel de lectura.")
+                button.setAccessibleDescription("No disponible desde este panel de lectura.")
             self.nav_buttons[key] = button
             layout.addWidget(button)
         layout.addStretch(1)
@@ -751,7 +768,7 @@ class BlackforgeWindow(QMainWindow):
         heading.setSpacing(1)
         self.mode_heading = QLabel("MODO OPTIMIZADO")
         self.mode_heading.setObjectName("bfTopMode")
-        self.status_subtitle = QLabel("Motor de innovación activo")
+        self.status_subtitle = QLabel("Catálogo local · sin comprobación de ejecución")
         self.status_subtitle.setObjectName("bfTopSubtitle")
         subtitle_font = QFont("Segoe UI")
         subtitle_font.setPixelSize(12)
@@ -779,7 +796,9 @@ class BlackforgeWindow(QMainWindow):
         self.back_button.setObjectName("bfBackButton")
         self.back_button.setAccessibleName("Volver a CRIBA")
         self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.back_button.setToolTip("Cerrar BLACKFORGE y volver a CRIBA")
+        self.back_button.setToolTip(
+            "Cerrar BLACKFORGE. Si lo abriste desde CRIBA, vuelve a la ventana original."
+        )
         self.back_button.setFixedSize(34, 32)
         self.back_button.clicked.connect(self.close)
         layout.addWidget(self.back_button)
@@ -798,9 +817,9 @@ class BlackforgeWindow(QMainWindow):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 18, 14, 8)
         layout.setSpacing(9)
-        title = QLabel("IDEAS GENERADAS (TOP 5)")
-        title.setObjectName("bfCardTitle")
-        layout.addWidget(title)
+        self.ideas_title_label = QLabel("CATÁLOGO · VISTA PREVIA")
+        self.ideas_title_label.setObjectName("bfCardTitle")
+        layout.addWidget(self.ideas_title_label)
 
         self.ideas_model = IdeasTableModel()
         self.ideas_table = QTableView()
@@ -813,15 +832,13 @@ class BlackforgeWindow(QMainWindow):
         self.ideas_table.setItemDelegate(PillDelegate(self.ideas_table))
         self.ideas_table.setShowGrid(False)
         self.ideas_table.setAlternatingRowColors(False)
-        self.ideas_table.setSelectionMode(QTableView.SelectionMode.NoSelection)
+        self.ideas_table.setAccessibleName("Catálogo y propuestas BLACKFORGE")
+        self.ideas_table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self.ideas_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.ideas_table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
-        self.ideas_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.ideas_table.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.ideas_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
+        self.ideas_table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.ideas_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.ideas_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.ideas_table.verticalHeader().setVisible(False)
         self.ideas_table.verticalHeader().setDefaultSectionSize(34)
         header = self.ideas_table.horizontalHeader()
@@ -831,12 +848,13 @@ class BlackforgeWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         for column in (3, 4, 5):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            self.ideas_table.setColumnWidth(column, 78)
+            self.ideas_table.setColumnWidth(column, 98 if column == 3 else 78)
         layout.addWidget(self.ideas_table, 1)
         self.idea_detail_label = QLabel(
-            "Ejecuta una generación para ver la propuesta explicada en lenguaje natural."
+            "Vista previa local: los registros del catálogo no son resultados de esta sesión."
         )
         self.idea_detail_label.setObjectName("bfIdeaDetail")
+        self.idea_detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.idea_detail_label.setWordWrap(True)
         self.idea_detail_label.setMaximumHeight(58)
         layout.addWidget(self.idea_detail_label)
@@ -851,7 +869,8 @@ class BlackforgeWindow(QMainWindow):
         layout.setSpacing(10)
         layout.addWidget(self._build_modes_panel())
         layout.addWidget(self._build_models_panel())
-        layout.addWidget(self._build_verification_panel())
+        self.verification_panel = self._build_verification_panel()
+        layout.addWidget(self.verification_panel)
         layout.addStretch(1)
         return column
 
@@ -995,13 +1014,33 @@ class BlackforgeWindow(QMainWindow):
         layout.setContentsMargins(14, 15, 14, 8)
         layout.setSpacing(20)
         layout.addWidget(_section_header("verify", "VERIFICACIÓN Y TRAZABILIDAD"))
+        notice = QLabel(
+            "Estado sin comprobar: este panel no acredita autorización ni ejecución."
+        )
+        notice.setWordWrap(True)
+        notice.setObjectName("bfVerifyTitle")
+        self.verification_notice = notice
+        notice.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        layout.addWidget(notice)
+        # C2: the case crosses to the ONE SUPRA service (the one Shadow manages)
+        # through the same SupraClient.  The button only exists once a proposal
+        # was interpreted; it never runs anything itself.
+        self.send_supra = QPushButton("⚛  ENVIAR CASO A SUPRA")
+        self.send_supra.setObjectName("bfSendSupraButton")
+        self.send_supra.setEnabled(False)
+        self.send_supra.clicked.connect(self._send_case_to_supra)
+        layout.addWidget(self.send_supra)
+        self.supra_result = QLabel("SUPRA · sin lectura todavía")
+        self.supra_result.setObjectName("bfVerifyTitle")
+        self.supra_result.setWordWrap(True)
+        layout.addWidget(self.supra_result)
         row = QHBoxLayout()
         row.setSpacing(6)
         specs = (
-            ("verify", "JUEZ /\nVERIFICADOR", "Activo"),
-            ("draw", "SORTEOS\nREALES", "Registrados"),
-            ("fingerprint", "TRAZABILIDAD", "Completa"),
-            ("results", "RESULTADOS\nESTRUCTURADOS", "Disponibles"),
+            ("verify", "JUEZ /\nVERIFICADOR", "Sin comprobar"),
+            ("draw", "REGISTRO\nDE SORTEOS", "Sin comprobar"),
+            ("fingerprint", "TRAZABILIDAD", "Sin comprobar"),
+            ("results", "RESULTADOS\nESTRUCTURADOS", "Sin comprobar"),
         )
         for icon, title, status in specs:
             tile = QFrame()
@@ -1012,14 +1051,15 @@ class BlackforgeWindow(QMainWindow):
             tile_layout.setContentsMargins(5, 7, 5, 6)
             tile_layout.setSpacing(4)
             tile_layout.addWidget(
-                LineIcon(icon, 38, active=True), 0, Qt.AlignmentFlag.AlignHCenter
+                LineIcon(icon, 38), 0, Qt.AlignmentFlag.AlignHCenter
             )
             title_label = QLabel(title)
             title_label.setObjectName("bfVerifyTitle")
             title_label.setMinimumWidth(0)
             title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            status_label = QLabel(f"●  {status}")
-            status_label.setObjectName("bfVerifyStatus")
+            status_label = QLabel(status)
+            status_label.setObjectName("bfVerifyTitle")
+            status_label.setWordWrap(True)
             status_label.setMinimumWidth(0)
             status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             tile_layout.addWidget(title_label, 1)
@@ -1029,25 +1069,33 @@ class BlackforgeWindow(QMainWindow):
         return panel
 
     def _populate_catalog_rows(self) -> None:
+        self.ideas_title_label.setText("CATÁLOGO · VISTA PREVIA")
         rows: list[tuple[str, ...]] = []
+        if self._catalog_unavailable:
+            self.status_subtitle.setText("Catálogo local no disponible")
+            self.idea_detail_label.setText("No se pudo leer el catálogo. No hay filas confirmadas.")
+        elif not self.snapshot["top"]:
+            self.idea_detail_label.setText("El catálogo local está vacío.")
         for index, record in enumerate(self.snapshot["top"], start=1):
             rows.append(
                 (
                     str(index),
-                    str(record.get("title") or "Idea técnica verificable"),
+                    str(record.get("title") or "Registro sin título"),
                     str(
                         record.get("functional_category_primary")
                         or record.get("source_family")
                         or "Análisis + IA"
                     ),
-                    _risk_text(str(record.get("risk_level") or "medium")),
-                    _novelty_text(float(record.get("uniqueness_score", 0) or 0)),
+                    _risk_text(record.get("risk_level")),
+                    _novelty_text(record.get("uniqueness_score")),
                     _priority_text(str(record.get("activation_tier") or "")),
                 )
             )
         self.ideas_model.set_rows(rows)
 
     def _select_navigation(self, key: str) -> None:
+        if key == "workbench":
+            return
         for name, button in self.nav_buttons.items():
             button.setChecked(name == key)
         if key == "associative":
@@ -1056,14 +1104,15 @@ class BlackforgeWindow(QMainWindow):
             self._select_mode("pure")
         elif key == "generation":
             self._select_mode(self.mode)
-        elif key == "workbench":
-            from PySide6.QtCore import QUrl
-            from PySide6.QtGui import QDesktopServices
-            QDesktopServices.openUrl(QUrl("http://localhost:8080/workbench"))
+        elif key == "home":
+            self.ideas_table.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif key == "verify":
+            self.right_scroll.ensureWidgetVisible(self.verification_notice, 12, 12)
+            self.verification_notice.setFocus(Qt.FocusReason.OtherFocusReason)
         elif key == "models":
             self._open_models()
         elif key == "history":
-            from .dialogs import show_history
+            from .dialogs import is_blackforge_history, show_blackforge_history, show_history
 
             loaded = show_history(self)
             if loaded:
@@ -1072,6 +1121,8 @@ class BlackforgeWindow(QMainWindow):
                     self.query_input.setText(packet["sheet"]["query"])
                     self._apply_generation_result({"invention_sheet": packet["sheet"],
                                                    "selected_index": packet["selected_index"]})
+                elif is_blackforge_history(packet):
+                    show_blackforge_history(self, packet)
                 else:
                     QMessageBox.information(
                         self,
@@ -1200,6 +1251,9 @@ class BlackforgeWindow(QMainWindow):
                     selected_index=result.get("selected_index", 0),
                 )
                 self._proposal_dialog.show()
+                self.ideas_title_label.setText("PROPUESTAS · MECANISMOS NO VALIDADOS")
+                if getattr(self, "send_supra", None) is not None:
+                    self.send_supra.setEnabled(True)
                 self.ideas_model.set_rows([
                     (str(index), str(entry.get("hipotesis") or entry["title"]),
                      " + ".join(entry.get("methods", [])), "Sin evaluar",
@@ -1216,15 +1270,8 @@ class BlackforgeWindow(QMainWindow):
             rows: list[tuple[str, ...]] = []
             for index, idea in enumerate(ideas[:5], start=1):
                 formatted = format_idea(idea, "es", index - 1)
-                convergence = idea.get("convergence") or {}
-                viability = float(convergence.get("viability", 0.8) or 0.8)
-                risk = (
-                    "Alto"
-                    if viability < 0.5
-                    else "Medio"
-                    if viability < 0.7
-                    else "Bajo"
-                )
+                # Feasibility is not a risk assessment.
+                risk = _risk_text(idea.get("risk_level"))
                 rows.append(
                     (
                         str(index),
@@ -1235,7 +1282,10 @@ class BlackforgeWindow(QMainWindow):
                         str(formatted["quality"]),
                     )
                 )
+            self.ideas_title_label.setText("RESULTADOS MOSTRADOS · NO VALIDADOS")
             self.ideas_model.set_rows(rows)
+            if not rows:
+                self.idea_detail_label.setText("No hay resultados para mostrar.")
             if rows:
                 lead = ideas[0]
                 detail = str(lead.get("description") or "").strip()
@@ -1278,13 +1328,146 @@ class BlackforgeWindow(QMainWindow):
 
     def _on_generation_error(self, message: str) -> None:
         self._set_busy(False)
-        first_line = message.splitlines()[0]
+        first_line = next(iter(message.splitlines()), "Sin detalle disponible")
         QMessageBox.warning(
             self,
             "BLACKFORGE",
             f"No se pudo completar la generación:\n{first_line}",
         )
-        self.status_subtitle.setText("Motor disponible · generación no completada")
+        self.status_subtitle.setText("Generación no completada · revisa el aviso")
+
+    # ------------------------------------------------------------ SUPRA (C2-C5)
+    def _case_dossier_for_supra(self) -> tuple[Any, dict[str, Any]]:
+        """Build the case dossier from an interpreted proposal; never invent."""
+        from ..blackforge_supra_bridge import build_case_dossier, build_lineage
+
+        sheet = self.invent_sheet
+        if not isinstance(sheet, dict):
+            raise ValueError(
+                "Genera e interpreta una propuesta antes de enviarla a SUPRA."
+            )
+        entries = sheet.get("entries") or []
+        entry = next(
+            (item for item in entries if item.get("estado_interpretacion") == "PROPUESTA"),
+            None,
+        )
+        if entry is None:
+            raise ValueError("No hay ninguna propuesta interpretada (PROPUESTA).")
+        query = str(sheet.get("query") or self.query_input.text().strip())
+        declared = entry.get("prueba") if isinstance(entry.get("prueba"), dict) else {}
+        supuestos = [
+            str(item) for item in entry.get("supuestos") or [] if str(item).strip()
+        ]
+        rival = str(
+            declared.get("alternativa_explicativa")
+            or (supuestos[0] if supuestos else "")
+        )
+        run_id = entry.get("run_id") or sheet.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("No se puede identificar la ejecución de esta propuesta.")
+        lineage = build_lineage(
+            case_id=f"blackforge-{run_id}"[:64],
+            revision=1,
+            scope=(
+                f"consulta:{query[:120]}",
+                "exclusion:sin-ejecucion-contra-objetivos",
+            ),
+            # The proof was not executed: no authorization exists yet.
+            authorization="NONE",
+            # Ideas are generated, not observed: promotion stays proposed.
+            evidence_origins=["GENERATED"],
+            mechanism=str(entry.get("mecanismo") or ""),
+            protocol=str(entry.get("prueba_concreta") or ""),
+        )
+        dossier = build_case_dossier(
+            lineage,
+            problema=query,
+            hipotesis=str(entry.get("hipotesis") or entry.get("title") or ""),
+            mecanismo=str(entry.get("mecanismo") or ""),
+            prueba={
+                "afirmacion_decisiva": str(entry.get("prueba_concreta") or ""),
+                "alternativa_explicativa": rival,
+                "intervencion_prueba": str(entry.get("prueba_concreta") or ""),
+                "observable": str(
+                    entry.get("observable") or declared.get("metrica")
+                    or entry.get("prueba_concreta") or ""
+                ),
+                "resultado_favorable_mecanismo": str(
+                    entry.get("resultado_favorable_mecanismo")
+                    or declared.get("resultado_favorable_mecanismo")
+                    or entry.get("hipotesis") or ""
+                ),
+                "resultado_favorable_alternativa": str(
+                    entry.get("resultado_favorable_alternativa")
+                    or declared.get("resultado_favorable_alternativa")
+                    or rival
+                ),
+                "regla_decision": str(
+                    entry.get("regla_decision") or declared.get("umbral")
+                    or entry.get("prueba_concreta") or ""
+                ),
+                "condicion_fracaso": str(
+                    entry.get("condicion_fracaso")
+                    or declared.get("condicion_fracaso") or ""
+                ),
+            },
+            contexto={
+                "product": "BLACKFORGE",
+                "evidence_mode": str(entry.get("evidence_mode") or ""),
+            },
+        )
+        return lineage, dossier
+
+    def _send_case_to_supra(self) -> None:
+        if getattr(self, "_supra_send_running", False):
+            return
+        try:
+            lineage, dossier = self._case_dossier_for_supra()
+            from ..supra_dossier import guardar_dossier_blackforge_reutilizable
+
+            saved, dossier = guardar_dossier_blackforge_reutilizable(dossier)
+        except (ValueError, OSError) as exc:
+            self.supra_result.setText(f"SUPRA · no enviado: {exc}")
+            return
+        self._supra_send_running = True
+        self.send_supra.setEnabled(False)
+        self.supra_result.setText(
+            f"SUPRA · enviando {dossier['candidate_id']} (dossier {saved.name})…"
+        )
+        objective = str(dossier["problema"])
+        from ..blackforge_supra_bridge import send_case_dossier
+        from .actions import Worker, _start_worker
+
+        worker = Worker(lambda: send_case_dossier(dossier, lineage, objective=objective))
+        worker.signals.done.connect(self._on_case_supra_done)
+        worker.signals.fail.connect(self._on_case_supra_failed)
+        _start_worker(self, worker)
+
+    def _on_case_supra_done(self, report: Any) -> None:
+        self._supra_send_running = False
+        self.send_supra.setEnabled(True)
+        if not isinstance(report, dict):
+            self.supra_result.setText("SUPRA · respuesta no válida")
+            return
+        read = report.get("read") or {}
+        promotion = report.get("promotion") or {}
+        self.supra_result.setText(
+            f"SUPRA {report.get('project_id')}: estado {read.get('status')} · "
+            f"workflow {read.get('workflow_status')} · "
+            f"verificación {read.get('verification_status')} · "
+            f"ejecución {read.get('secure_sandbox_status')} · "
+            f"científico {read.get('scientific_status')}\n"
+            f"Promoción: {promotion.get('status')} ({promotion.get('reason')})"
+        )
+
+    def _on_case_supra_failed(self, message: str) -> None:
+        self._supra_send_running = False
+        self.send_supra.setEnabled(True)
+        first = next(iter(str(message).splitlines()), "sin detalle")
+        self.supra_result.setText(f"SUPRA · NO CONFIRMADO: {first[:200]}")
+        QMessageBox.warning(
+            self, "BLACKFORGE · SUPRA", f"No se pudo enviar el caso:\n{first}"
+        )
 
     def _open_models(self) -> None:
         from .model_settings_dialog import open_model_settings
@@ -1641,7 +1824,8 @@ QTableView#bfIdeasTable {{
     color: #C6C7C5;
     font-size: 10px;
     font-weight: 400;
-    selection-background-color: transparent;
+    selection-background-color: #374750;
+    selection-color: #FFFFFF;
     gridline-color: #202528;
 }}
 QTableView#bfIdeasTable::item {{

@@ -236,7 +236,7 @@ def test_mutation_loop_accepts_survived_search_and_may_mutate() -> None:
 def test_mutation_loop_respects_max_rounds() -> None:
     """The loop must not exceed max_prior_art_rounds."""
     protocol = AdversarialSearchProtocol(
-        candidate_id="cand_test",
+        candidate_id=_CandidateFactory.candidate().candidate_id,
         max_prior_art_rounds=1,
         max_mutations_per_candidate=0,
     )
@@ -264,7 +264,7 @@ def test_mutation_loop_respects_max_rounds() -> None:
 def test_mutation_loop_respects_mutation_budget() -> None:
     """The loop must not exceed max_mutations_per_candidate."""
     protocol = AdversarialSearchProtocol(
-        candidate_id="cand_test",
+        candidate_id=_CandidateFactory.candidate().candidate_id,
         max_prior_art_rounds=3,
         max_mutations_per_candidate=1,
     )
@@ -290,3 +290,193 @@ def test_mutation_loop_respects_mutation_budget() -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+@pytest.mark.parametrize("mismatch", ["assessment", "protocol"])
+def test_f41_cross_candidate_replay_rejected_before_search(
+    mismatch: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prior match for candidate A cannot be replayed as candidate B."""
+    candidate = _CandidateFactory.candidate()
+    scout = _CrossDomainScoutForLoop()
+    results = _results_with_docs()
+    skeptic = PriorArtSkeptic().review(candidate, results)
+    match = PriorArtMatch(doc=results["dummy"].documents[0], similarity=0.9)
+    initial = PriorArtVerdictEngine().assess(
+        candidate, results, skeptic, matches=[match],
+    )
+    protocol = AdversarialSearchProtocol(
+        candidate_id=candidate.candidate_id, max_prior_art_rounds=1,
+    )
+    if mismatch == "assessment":
+        initial.candidate_id = "foreign-candidate"
+    else:
+        protocol = AdversarialSearchProtocol(
+            candidate_id="foreign-candidate", max_prior_art_rounds=1,
+        )
+
+    monkeypatch.setattr(
+        scout, "cross_search",
+        lambda *_a, **_kw: pytest.fail("mismatch must not launch a search"),
+    )
+    with pytest.raises(ValueError, match="CANDIDATE_LINEAGE_MISMATCH"):
+        run_prior_art_mutation_loop(
+            candidate=candidate, initial_assessment=initial,
+            protocol=protocol, scout=scout,
+        )
+
+
+@pytest.mark.parametrize("mutation", [
+    "survived_with_matches", "partial_without_matches", "survived_with_gaps",
+])
+def test_f41_initial_assessment_contradictions_block_replay(
+    mutation: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """False coverage and inconsistent initial evidence fail before I/O."""
+    candidate = _CandidateFactory.candidate()
+    scout = _CrossDomainScoutForLoop()
+    results = _results_with_docs()
+    skeptic = PriorArtSkeptic().review(candidate, results)
+    initial = PriorArtVerdictEngine().assess(
+        candidate, results, skeptic, matches=[],
+    )
+    match = PriorArtMatch(doc=results["dummy"].documents[0], similarity=0.9)
+    if mutation == "survived_with_matches":
+        initial.matches.append(match)
+        expected = "INITIAL_MATCHES_CONTRADICTION"
+    elif mutation == "partial_without_matches":
+        initial.verdict = PriorArtVerdict.PARTIAL_PRIOR_ART.value
+        expected = "INITIAL_MATCHES_CONTRADICTION"
+    else:
+        initial.coverage_limitations = ("source_failure:dummy",)
+        expected = "INITIAL_COVERAGE_CONTRADICTION"
+
+    protocol = AdversarialSearchProtocol(
+        candidate_id=candidate.candidate_id, max_prior_art_rounds=1,
+    )
+    monkeypatch.setattr(
+        scout, "cross_search",
+        lambda *_a, **_kw: pytest.fail("invalid replay must not contact sources"),
+    )
+    with pytest.raises(ValueError, match=expected):
+        run_prior_art_mutation_loop(
+            candidate=candidate, initial_assessment=initial,
+            protocol=protocol, scout=scout,
+        )
+
+
+@pytest.mark.parametrize("mutate_field", ["title", "abstract", "url"])
+def test_f41_reused_document_id_cannot_change_material_content(
+    mutate_field: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same source+ID, different content is an unresolved lineage collision."""
+    candidate = _CandidateFactory.candidate()
+    scout = _CrossDomainScoutForLoop()
+    observed = _results_with_docs()
+    skeptic = PriorArtSkeptic().review(candidate, observed)
+    match = PriorArtMatch(doc=observed["dummy"].documents[0], similarity=0.7)
+    initial = PriorArtVerdictEngine().assess(
+        candidate, observed, skeptic, matches=[match],
+    )
+    repeated = _results_with_docs()
+    setattr(
+        repeated["dummy"].documents[0], mutate_field,
+        "forged-new-content",
+    )
+    monkeypatch.setattr(
+        scout, "cross_search",
+        lambda *_a, **_kw: repeated,
+    )
+    protocol = AdversarialSearchProtocol(
+        candidate_id=candidate.candidate_id, max_prior_art_rounds=1,
+    )
+    with pytest.raises(ValueError, match="DOCUMENT_ID_CONTENT_COLLISION"):
+        run_prior_art_mutation_loop(
+            candidate=candidate, initial_assessment=initial,
+            protocol=protocol, scout=scout,
+        )
+
+
+def test_f41_same_id_same_content_replay_remains_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-retrieval with only a different timestamp must not be rejected."""
+    candidate = _CandidateFactory.candidate()
+    scout = _CrossDomainScoutForLoop()
+    observed = _results_with_docs()
+    skeptic = PriorArtSkeptic().review(candidate, observed)
+    match = PriorArtMatch(doc=observed["dummy"].documents[0], similarity=0.7)
+    initial = PriorArtVerdictEngine().assess(
+        candidate, observed, skeptic, matches=[match],
+    )
+    repeated = _results_with_docs()
+    repeated["dummy"].documents[0].provenance = {
+        "url": "https://example.com/patent/1",
+        "retrieved_at": "2099-01-01T00:00:00Z",
+    }
+    monkeypatch.setattr(scout, "cross_search", lambda *_a, **_kw: repeated)
+    protocol = AdversarialSearchProtocol(
+        candidate_id=candidate.candidate_id, max_prior_art_rounds=1,
+    )
+    result = run_prior_art_mutation_loop(
+        candidate=candidate, initial_assessment=initial,
+        protocol=protocol, scout=scout,
+    )
+    assert result.verdict == PriorArtVerdict.PARTIAL_PRIOR_ART.value
+    assert result.rounds_completed == 1
+
+
+def test_f41_replay_uses_snapshot_when_caller_mutates_original_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An adversarial callback cannot rewrite the historical matched document."""
+    candidate = _CandidateFactory.candidate()
+    scout = _CrossDomainScoutForLoop()
+    observed = _results_with_docs()
+    skeptic = PriorArtSkeptic().review(candidate, observed)
+    match = PriorArtMatch(doc=observed["dummy"].documents[0], similarity=0.7)
+    initial = PriorArtVerdictEngine().assess(
+        candidate, observed, skeptic, matches=[match],
+    )
+    fresh = _results_with_docs()
+
+    def mutate_original_then_return(*_args: Any, **_kwargs: Any):
+        initial.matches[0].doc.title = "external post-handoff mutation"
+        return fresh
+
+    monkeypatch.setattr(scout, "cross_search", mutate_original_then_return)
+    protocol = AdversarialSearchProtocol(
+        candidate_id=candidate.candidate_id, max_prior_art_rounds=1,
+    )
+    result = run_prior_art_mutation_loop(
+        candidate=candidate, initial_assessment=initial,
+        protocol=protocol, scout=scout,
+    )
+    assert initial.matches[0].doc.title == "external post-handoff mutation"
+    assert result.verdict == PriorArtVerdict.PARTIAL_PRIOR_ART.value
+
+
+def test_f41_invalid_match_container_rejected_before_source_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = _CandidateFactory.candidate()
+    scout = _CrossDomainScoutForLoop()
+    observed = _results_with_docs()
+    skeptic = PriorArtSkeptic().review(candidate, observed)
+    initial = PriorArtVerdictEngine().assess(
+        candidate, observed, skeptic,
+        matches=[PriorArtMatch(doc=observed["dummy"].documents[0])],
+    )
+    initial.matches = (match for match in initial.matches)
+    monkeypatch.setattr(
+        scout, "cross_search",
+        lambda *_a, **_kw: pytest.fail("invalid input must not contact sources"),
+    )
+    protocol = AdversarialSearchProtocol(
+        candidate_id=candidate.candidate_id, max_prior_art_rounds=1,
+    )
+    with pytest.raises(TypeError, match="INITIAL_MATCHES_INVALID"):
+        run_prior_art_mutation_loop(
+            candidate=candidate, initial_assessment=initial,
+            protocol=protocol, scout=scout,
+        )

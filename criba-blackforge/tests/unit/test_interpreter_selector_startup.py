@@ -1,4 +1,4 @@
-"""Interpreter selector shows 'Cargar modelo' on startup when no local model."""
+"""Interpreter selector starts in a neutral selection without choosing a model."""
 from __future__ import annotations
 
 import os
@@ -20,16 +20,21 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def test_interpreter_selector_shows_cargar_modelo_on_startup(qapp) -> None:
+def test_interpreter_selector_starts_without_model(qapp) -> None:
     from criba.interprete.seleccion import BACKEND_LOCAL
     from shadow_window import ShadowWindow
 
     win = ShadowWindow()
     selector = win.topcards.interpreter_selector
-    # La entrada local ya no está en un índice fijo: entre el externo y ella
-    # están los modelos gratuitos del proxy. Se localiza por su userData.
+    # No una cuota gratuita caducada ni un modelo remoto por defecto.
+    assert selector.currentIndex() == 0
+    assert selector.currentData() is None
+    assert selector.itemText(0) == "Sin modelo seleccionado"
+    assert [selector.itemData(i) for i in range(1, 7)] == [
+        "source:hermes-free", "source:hermes", "source:opencode",
+        "source:opencode-free", "source:openrouter", "source:ollama"
+    ]
     local_index = next(
         i for i in range(selector.count()) if selector.itemData(i) == BACKEND_LOCAL
     )
-    # On startup, the local option should say "Cargar modelo", not "Local"
-    assert selector.itemText(local_index) == "Cargar modelo"
+    assert "GGUF" in selector.itemText(local_index)

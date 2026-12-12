@@ -15,7 +15,9 @@ Honest scope (no unsupported claims):
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TypedDict
 
 from ..contracts import InventionCandidate
 
@@ -46,6 +48,15 @@ class TrizPrinciple:
             raise ValueError("principle description must not be empty")
         if self.technique_id != TRIZ_TECHNIQUE_ID:
             raise ValueError(f"technique_id must be {TRIZ_TECHNIQUE_ID}")
+
+
+    def to_dict(self) -> dict[str, int | str]:
+        return {
+            "number": self.number,
+            "name": self.name,
+            "description": self.description,
+            "technique_id": self.technique_id,
+        }
 
 
 _PRINCIPLES: tuple[TrizPrinciple, ...] = (
@@ -137,3 +148,168 @@ def generate_triz_hypotheses(
             )
         )
     return candidates
+
+
+class TrizPreparedPrompt(TypedDict):
+    number: int
+    name: str
+    technique_id: str
+    problem: str
+    prompt: str
+    kind: str
+    validation: str
+    matrix_available: bool
+
+
+def prepare_triz_selection(problem: str, principle_numbers: object) -> list[TrizPreparedPrompt]:
+    """Prepare reasoning questions in the caller's explicit order, without execution."""
+    normalized = problem.strip()
+    if not normalized:
+        raise ValueError("T057 requiere un problema no vacío")
+    if (
+        not isinstance(principle_numbers, list)
+        or not 1 <= len(principle_numbers) <= PRINCIPLES_COUNT
+        or any(type(number) is not int or not 1 <= number <= PRINCIPLES_COUNT
+               for number in principle_numbers)
+        or len(set(principle_numbers)) != len(principle_numbers)
+    ):
+        raise ValueError("principle_numbers debe contener enteros distintos entre 1 y 40")
+    selected = [get_principle(number) for number in principle_numbers]
+    return [
+        {
+            "number": principle.number,
+            "name": principle.name,
+            "technique_id": principle.technique_id,
+            "problem": normalized,
+            "prompt": (
+                f"Problema: {normalized}. {principle.description} "
+                "¿Qué cambio concreto aplicaría el principio? "
+                "Define una comparación medible y una condición de fracaso."
+            ),
+            "kind": "HYPOTHESIS_PROMPT",
+            "validation": "NOT_VERIFIED",
+            "matrix_available": CONTRADICTION_MATRIX_AVAILABLE,
+        }
+        for principle in selected
+    ]
+
+
+class TrizTradeoffPrompt(TypedDict):
+    number: int
+    prompt: str
+
+
+class TrizDeclaredTradeoff(TypedDict):
+    problem: str
+    improve: str
+    protect: str
+    input_status: str
+    selection_source: str
+    validation: str
+    matrix_available: bool
+    prompts: list[TrizTradeoffPrompt]
+
+
+def _tradeoff_text(value: object, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= limit:
+        raise ValueError(f"{field} debe contener entre 1 y {limit} caracteres")
+    normalized = " ".join(value.split())
+    if not normalized or not normalized.isprintable():
+        raise ValueError(f"{field} debe contener texto visible")
+    return normalized
+
+
+def prepare_declared_tradeoff(
+    *, problem: object, improve: object, protect: object, principle_numbers: object
+) -> TrizDeclaredTradeoff:
+    """Prepare questions for an explicitly declared tradeoff.
+
+    This neither mines contradictions from text nor checks that one exists.
+    Principle choice and its order remain the caller's, not a matrix result.
+    """
+    context = _tradeoff_text(problem, "problem", 2000)
+    target = _tradeoff_text(improve, "improve", 500)
+    safeguard = _tradeoff_text(protect, "protect", 500)
+    if target.casefold() == safeguard.casefold():
+        raise ValueError("improve y protect deben describir condiciones distintas")
+    selected = prepare_triz_selection(context, principle_numbers)
+    return {
+        "problem": context,
+        "improve": target,
+        "protect": safeguard,
+        "input_status": "USER_DECLARED_UNVERIFIED",
+        "selection_source": "CALLER",
+        "validation": "NOT_VERIFIED",
+        "matrix_available": CONTRADICTION_MATRIX_AVAILABLE,
+        "prompts": [
+            {
+                "number": row["number"],
+                "prompt": (
+                    f"{row['prompt']} Objetivo de mejora: {target}. "
+                    f"Condición a preservar: {safeguard}. "
+                    "Mide ambos por separado antes y después; "
+                    "rechaza la hipótesis si no se preserva la condición."
+                ),
+            }
+            for row in selected
+        ],
+    }
+
+
+class CatalogTrizTrace(TypedDict):
+    operator_id: str
+    catalog_transformation: str
+    input_status: str
+    reported_operation: str | None
+    validation: str
+    matrix_available: bool
+
+
+def catalog_triz_trace(entry: Mapping[str, object]) -> list[CatalogTrizTrace]:
+    """Describe catalog records and positional claims, never causal proof.
+
+    The two ordered records are the local input prepared for interpretation,
+    not a receipt for a request or proof that a model applied them.
+    The transformation is from that snapshot, not read from the current
+    catalog. History or caller-supplied methods can differ from it.
+    """
+    raw = entry.get("cross_operational_records")
+    if not isinstance(raw, list) or len(raw) != 2 or not all(isinstance(r, dict) for r in raw):
+        return []
+    ids = [r.get("id") for r in raw]
+    matched = (
+        entry.get("method_ids") == ids
+        and all(isinstance(item, str) and item for item in ids)
+        and ids[0] != ids[1]
+    )
+    contributions = entry.get("aportacion_por_tecnica")
+    declared = (
+        contributions
+        if matched and entry.get("estado_interpretacion") == "PROPUESTA"
+        and isinstance(contributions, list) and len(contributions) == 2
+        and all(isinstance(item, str) and item.strip() for item in contributions)
+        else None
+    )
+    result: list[CatalogTrizTrace] = []
+    for index, record in enumerate(raw):
+        operator_id = record.get("id")
+        operation = record.get("operator_record")
+        if (
+            operator_id not in ("OP-TRIZ-01", "OP-TRIZ-02", "OP-TRIZ-03")
+            or record.get("source") != "triz_koestler"
+            or not isinstance(operation, dict)
+            or operation.get("operator_id") != operator_id
+        ):
+            continue
+        transformation = operation.get("transformation")
+        if not isinstance(transformation, str) or not transformation.strip():
+            continue
+        result.append({
+            "operator_id": operator_id,
+            "catalog_transformation": transformation.strip()[:600],
+            "input_status": "PREPARED_FOR_INTERPRETATION" if matched else "UNKNOWN",
+            "reported_operation": declared[index].strip()[:300] if declared else None,
+            "validation": "NOT_VERIFIED",
+            "matrix_available": CONTRADICTION_MATRIX_AVAILABLE,
+        })
+    return result

@@ -6,8 +6,15 @@ for one run; cancellation prevents the next request, not the one already in flig
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
+
+OFFLINE_INVENTION_MESSAGE = "La generación de propuestas no está disponible en modo offline."
+
+
+def invention_offline() -> bool:
+    return os.environ.get("CRIBA_INVENTAR_OFFLINE") == "1"
 
 
 def run_invention(
@@ -23,6 +30,9 @@ def run_invention(
     history_storage: Any = True,
     write_ledger: bool = True,
 ) -> dict[str, Any]:
+    if invention_offline():
+        raise RuntimeError(OFFLINE_INVENTION_MESSAGE)
+
     from .intelligence.refresh import default_store
     from .interprete.seleccion import (
         construir_interprete,

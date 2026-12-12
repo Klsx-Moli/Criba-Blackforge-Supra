@@ -554,3 +554,64 @@ class TestIntegracionUI:
             assert "Generación 1" not in text
         finally:
             win.close()
+
+
+def test_offline_click_reports_refusal_and_leaves_controls_usable(qapp, monkeypatch):
+    from criba.ui import actions
+    from shadow_window import ShadowWindow
+
+    monkeypatch.setenv("CRIBA_INVENTAR_OFFLINE", "1")
+
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("offline refusal must happen before scheduling a worker")
+
+    monkeypatch.setattr(actions, "_start_worker", unexpected_worker)
+    win = ShadowWindow(database=":memory:")
+    try:
+        win.show()
+        win.problem = "Organizar libros por tema"
+        win.topcards.btn_inv.setEnabled(True)
+        qapp.processEvents()
+        assert win.topcards.interpreter_selector.currentData() is None
+
+        win.topcards.btn_inv.click()
+        qapp.processEvents()
+
+        assert not win.errorBanner.isHidden()
+        assert "no está disponible en modo offline" in win.errorBannerText.text()
+        assert win.topcards.btn_inv.isEnabled()
+        assert win.topcards.interpreter_selector.isEnabled()
+        win.errorDismissBtn.click()
+        assert win.errorBanner.isHidden()
+    finally:
+        win.close()
+
+
+def test_untrusted_proposal_pass_does_not_promote_either_shadow_view(shadow_window, tmp_path):
+    from criba.storage import Storage
+
+    entry = {
+        **_make_entry("Hipótesis sintética"),
+        "evidence_mode": "validated",
+        "verification_status": "PASS",
+        "critica": {
+            "evaluation_status": "CRITIQUED",
+            "independent_validation": True,
+            "respuesta": {"pertinente": True, "objeciones": []},
+        },
+    }
+    # The unversioned proposal packet is restored as data, not a SUPRA readback.
+    path = tmp_path / "restored-proposal.sqlite3"
+    ident = Storage(path).save_invention({"query": "Objetivo sintético", "entries": [entry]})
+    restored = Storage(path).get(ident)["packet"]["sheet"]["entries"][0]
+    assert restored["verification_status"] == "PASS"
+    shadow_window.candidates.set_interpreter_entries([restored])
+    for expanded in (False, True):
+        panel = shadow_window.candidates
+        assert panel.details_expanded is expanded
+        text = panel.interpretation_output.toPlainText()
+        assert "VALIDACIÓN PENDIENTE" in text
+        assert "emitio verification PASS" not in text
+        assert "PERTINENCIA NO VERIFICADA" in text
+        if not expanded:
+            panel.mas_expandir_btn.click()

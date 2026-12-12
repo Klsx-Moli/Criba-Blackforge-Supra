@@ -34,10 +34,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .profile_paths import profile_root
+
 from .catalog import methods as catalog_methods
 from .intelligence.contracts import InventionCandidate, SourceQueryResult
 from .intelligence.evidence_context import fts_query, retrieve_evidence_context
 from .intelligence.prior_art.lattice import build_query_lattice
+from .intelligence.prior_art.literal_probe import probe_literal_mechanism
 from .intelligence.prior_art.mutation_loop import run_prior_art_mutation_loop
 from .intelligence.prior_art.protocol import AdversarialSearchProtocol
 from .intelligence.prior_art.scouts import CrossDomainScout
@@ -68,8 +71,7 @@ def _pending_proposal(error: str) -> dict[str, Any]:
 
 
 def _ledger_dir() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    return base / "CRIBA-Blackforge" / "invention_ledger"
+    return profile_root() / "invention_ledger"
 
 
 def _offline_mode(offline: bool | None) -> bool:
@@ -221,6 +223,24 @@ def _assess_candidate(
     skeptic = PriorArtSkeptic()
     report = skeptic.review(candidate, results)
     assessment = verdict_engine.assess(candidate, results, report, matches=[])
+    literal_probe = probe_literal_mechanism(candidate, results).to_dict()
+
+    # No verified materiality-level candidate-mechanism ↔ document matcher is executed in this path:
+    # the list of matches is literally empty, not a verified zero-overlap
+    # result. The literal probe only produces review cues (never matches).
+    # Do not expose SURVIVED_SEARCH as "no nearby prior art" or spend
+    # additional search rounds to repeat an untested materiality claim.
+    if assessment.verdict == "SURVIVED_SEARCH":
+        return {
+            "verdict": "UNRESOLVED",
+            "queries": list(assessment.queries_executed[:8]),
+            "rounds": 0,
+            "mutations": 0,
+            "assessments": [assessment.verdict],
+            "literal_probe": literal_probe,
+            "detail": "prior-art-match-not-executed: no materiality comparison; "
+                      "literal overlap probe is screening only",
+        }
 
     try:
         mutation = run_prior_art_mutation_loop(
@@ -229,23 +249,33 @@ def _assess_candidate(
             protocol=protocol,
             scout=scout,
         )
+        # A lexical screening hit is NOT proof of material mechanism
+        # identity. No production matcher attests either favorable verdict.
+        comparison_unverified = mutation.verdict in {
+            "SURVIVED_SEARCH", "PARTIAL_PRIOR_ART",
+        }
         return {
-            "verdict": mutation.verdict,
+            "verdict": "UNRESOLVED" if comparison_unverified else mutation.verdict,
             "queries": list(mutation.queries_executed[:8]),
             "rounds": mutation.rounds_completed,
             "mutations": mutation.mutations_completed,
             "assessments": list(mutation.assessments_by_round),
-            "detail": "",
+            "literal_probe": literal_probe,
+            "detail": (
+                "prior-art-match-not-executed: no materiality comparison"
+                if comparison_unverified else ""
+            ),
         }
     except ValueError as exc:
-        # Fail-closed del loop (UNRESOLVED inicial u otro contrato): el
-        # veredicto de la evaluación directa es el resultado honesto.
+        # A later failed round cannot inherit a positive earlier verdict.
+        # Keep the prior assessment visible as trace, not as the final claim.
         return {
-            "verdict": assessment.verdict,
+            "verdict": "UNRESOLVED",
             "queries": list(assessment.queries_executed[:8]),
             "rounds": 0,
             "mutations": 0,
             "assessments": [assessment.verdict],
+            "literal_probe": literal_probe,
             "detail": f"mutation-loop-fail-closed: {exc}",
         }
 
@@ -256,6 +286,10 @@ def _estado_antecedentes(assessment: dict[str, Any]) -> str:
     verdict = assessment.get("verdict")
     detail = str(assessment.get("detail") or "")
     queries = assessment.get("queries") or []
+    # Historical dossiers may have a positive verdict plus a later failed
+    # mutation. Failure metadata is authoritative over the optimistic label.
+    if detail.startswith(("mutation-loop-fail-closed", "prior-art-match-not-executed")):
+        return "busqueda_incompleta"
     if verdict == "PARTIAL_PRIOR_ART":
         return "antecedente_cercano_encontrado"
     if verdict == "SURVIVED_SEARCH":
@@ -541,7 +575,13 @@ def invent(
             origin="NEW_IIE",
         )
         # 2) Crítica automática sobre la propuesta (no validación independiente).
-        judged = _judge(query, {**idea, "critica": proposal.get("critica", {})}, is_offline)
+        # A pending proposal may carry a prior critique payload for diagnostics,
+        # but it must not promote that critique to a successful judge outcome.
+        # Preserve proposal["critica"] in the audit entry below unchanged.
+        critic_for_judge = (
+            proposal.get("critica", {}) if proposal.get("estado") == "PROPUESTA" else {}
+        )
+        judged = _judge(query, {**idea, "critica": critic_for_judge}, is_offline)
         # 3) Antecedentes del mecanismo (nunca del título).
         assessment = _assess_candidate(candidate, active_sources)
         return {
@@ -989,6 +1029,12 @@ def append_ledger(sheet: dict[str, Any], ledger_dir: Path | None = None) -> Path
                 "verdict": e["prior_art"]["verdict"],
                 "queries": e["prior_art"]["queries"],
                 "detail": e["prior_art"]["detail"],
+                # F42: keep the diagnostic screening trace in JSONL. Missing
+                # data remain None, never an invented zero/negative result.
+                "literal_probe": e["prior_art"].get("literal_probe"),
+                "prior_art_assessments": e["prior_art"].get("assessments"),
+                "prior_art_rounds": e["prior_art"].get("rounds"),
+                "prior_art_mutations": e["prior_art"].get("mutations"),
             }
             for e in sheet["entries"]
         ],

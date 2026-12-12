@@ -10,17 +10,20 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -29,6 +32,11 @@ from .model_config import ModelProfile, ModelSettings, load_model_settings
 MAX_SEMANTIC_CANDIDATES = 12
 SEMANTIC_BATCH_SIZE = MAX_SEMANTIC_CANDIDATES
 _MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024
+_CONTEXT_REJECTED = re.compile(
+    r"request \(([0-9]{1,9}) tokens\) exceeds the available context size "
+    r"\(([0-9]{1,9}) tokens\)(?:, try increasing it)?",
+    re.IGNORECASE,
+)
 _SEMANTIC_TEXT_LIMITS = {
     "candidate_id": 120,
     "title": 120,
@@ -40,6 +48,41 @@ _SEMANTIC_TEXT_LIMITS = {
 
 class ModelRuntimeError(RuntimeError):
     """Raised when a configured local model cannot produce a valid response."""
+
+
+class LocalContextLimitError(ModelRuntimeError):
+    """A structured llama.cpp error reported a prompt exceeding its context."""
+
+    def __init__(self, *, requested: int, available: int) -> None:
+        self.requested = requested
+        self.available = available
+        super().__init__(
+            f"El modelo necesita {requested} tokens de entrada y llama.cpp dispone de "
+            f"{available}. Amplía Contexto en Modelos IA y reinicia el servidor si ya "
+            "estaba abierto. Las ideas deterministas se conservan."
+        )
+
+
+def _local_context_error(code: int, path: str, detail: str) -> LocalContextLimitError | None:
+    if code != 400 or path != "/v1/chat/completions":
+        return None
+    try:
+        envelope = json.loads(detail)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    error = envelope.get("error")
+    if not isinstance(error, dict) or error.get("type") != "exceed_context_size_error":
+        return None
+    message = error.get("message")
+    match = _CONTEXT_REJECTED.fullmatch(message) if isinstance(message, str) else None
+    if match is None:
+        return None
+    requested, available = map(int, match.groups())
+    if not 0 < available < requested:
+        return None
+    return LocalContextLimitError(requested=requested, available=available)
 
 
 class SemanticIdea(BaseModel):
@@ -92,7 +135,38 @@ _SEMANTIC_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_STARTED_SERVERS: dict[str, subprocess.Popen[bytes]] = {}
+@dataclass(frozen=True)
+class _StartedServer:
+    process: subprocess.Popen[bytes]
+    gguf: Path
+
+
+_STARTED_SERVERS: dict[int, _StartedServer] = {}
+_SERVERS_LOCK = threading.Lock()
+
+
+def _configured_gguf(profile: ModelProfile) -> Path:
+    try:
+        # Resolve the selected path, never a path claimed by an HTTP response.
+        return Path(profile.gguf_path).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ModelRuntimeError("No se pudo resolver el archivo GGUF configurado.") from exc
+
+
+def _live_server(profile: ModelProfile, port: int) -> _StartedServer | None:
+    # Called with _SERVERS_LOCK held. Both local hostnames share the bind port.
+    entry = _STARTED_SERVERS.get(port)
+    if entry is None:
+        return None
+    if entry.process.poll() is not None:
+        del _STARTED_SERVERS[port]
+        return None
+    if profile.gguf_path.strip() and entry.gguf != _configured_gguf(profile):
+        raise ModelRuntimeError(
+            "El puerto está ocupado por un llama-server iniciado con otro archivo GGUF. "
+            "Cierra el runtime anterior o configura otro puerto."
+        )
+    return entry
 
 
 def _terminate_process(process: subprocess.Popen[bytes]) -> None:
@@ -106,12 +180,36 @@ def _terminate_process(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=2.0)
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Local model traffic must never follow a redirect."""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
 def _http_json(
     url: str,
     *,
     payload: Mapping[str, Any] | None = None,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or port is None
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("not a local HTTP URL")
+    except ValueError as exc:
+        raise ModelRuntimeError("URL del runtime local inválida.") from exc
     body = None
     method = "GET"
     headers = {"Accept": "application/json"}
@@ -121,7 +219,8 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     request = Request(url, data=body, headers=headers, method=method)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        with opener.open(request, timeout=timeout) as response:
             encoded = response.read(_MAX_HTTP_RESPONSE_BYTES + 1)
             if len(encoded) > _MAX_HTTP_RESPONSE_BYTES:
                 raise ModelRuntimeError(
@@ -138,6 +237,11 @@ def _http_json(
             detail = exc.read(4096).decode("utf-8", errors="replace").strip()
         except OSError:
             detail = ""
+        finally:
+            exc.close()
+        context_error = _local_context_error(exc.code, parsed.path, detail)
+        if context_error is not None:
+            raise context_error from exc
         suffix = f": {detail[:500]}" if detail else ""
         raise ModelRuntimeError(
             f"El runtime local rechazó {url} (HTTP {exc.code}){suffix}"
@@ -148,7 +252,7 @@ def _http_json(
         ) from exc
     try:
         decoded = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ModelRuntimeError(
             "El runtime devolvió una respuesta que no es JSON."
         ) from exc
@@ -161,7 +265,11 @@ def _local_endpoint(profile: ModelProfile) -> tuple[str, str, int]:
     """Validate and return a loopback-only HTTP endpoint."""
 
     endpoint = profile.endpoint.strip().rstrip("/")
-    parsed = urlparse(endpoint)
+    try:
+        parsed = urlparse(endpoint)
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ModelRuntimeError("El endpoint local no es válido.") from exc
     if (
         parsed.scheme != "http"
         or parsed.hostname not in {"127.0.0.1", "localhost"}
@@ -175,10 +283,9 @@ def _local_endpoint(profile: ModelProfile) -> tuple[str, str, int]:
         raise ModelRuntimeError(
             "El runtime debe usar un endpoint HTTP local como http://127.0.0.1:8080."
         )
-    try:
-        port = int(parsed.port or (11434 if profile.backend == "ollama" else 8080))
-    except ValueError as exc:
-        raise ModelRuntimeError("El puerto del endpoint local no es válido.") from exc
+    port = explicit_port if explicit_port is not None else (
+        11434 if profile.backend == "ollama" else 8080
+    )
     if not 1 <= port <= 65535:
         raise ModelRuntimeError("El puerto del endpoint local no es válido.")
     hostname = str(parsed.hostname)
@@ -210,13 +317,12 @@ def _loopback_server_address(endpoint: str) -> tuple[str, int]:
 
 
 def _start_llama_server(profile: ModelProfile) -> None:
-    if profile.id in _STARTED_SERVERS:
-        process = _STARTED_SERVERS[profile.id]
-        if process.poll() is None:
+    host, port = _loopback_server_address(profile.endpoint)
+    with _SERVERS_LOCK:
+        if _live_server(profile, port) is not None:
             return
-        _STARTED_SERVERS.pop(profile.id, None)
 
-    gguf = Path(profile.gguf_path).expanduser()
+    gguf = _configured_gguf(profile)
     if gguf.suffix.casefold() != ".gguf" or not gguf.is_file():
         raise ModelRuntimeError("Selecciona un archivo de modelo .gguf existente.")
 
@@ -227,7 +333,6 @@ def _start_llama_server(profile: ModelProfile) -> None:
             "No se encontró llama-server.exe. Selecciónalo en Modelos IA."
         )
 
-    host, port = _loopback_server_address(profile.endpoint)
     command = [
         str(server),
         "-m",
@@ -249,18 +354,21 @@ def _start_llama_server(profile: ModelProfile) -> None:
     creation_flags = 0
     if sys.platform == "win32":
         creation_flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    try:
-        process = subprocess.Popen(
-            command,
-            cwd=str(server.parent),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-        )
-    except OSError as exc:
-        raise ModelRuntimeError(f"No se pudo iniciar llama-server: {exc}") from exc
-    _STARTED_SERVERS[profile.id] = process
+    with _SERVERS_LOCK:
+        if _live_server(profile, port) is not None:
+            return
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(server.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+        except OSError as exc:
+            raise ModelRuntimeError(f"No se pudo iniciar llama-server: {exc}") from exc
+        _STARTED_SERVERS[port] = entry = _StartedServer(process, gguf)
 
     try:
         deadline = time.monotonic() + 75.0
@@ -275,8 +383,10 @@ def _start_llama_server(profile: ModelProfile) -> None:
             time.sleep(0.35)
         raise ModelRuntimeError("llama-server no quedó listo antes del tiempo límite.")
     except Exception:
-        _STARTED_SERVERS.pop(profile.id, None)
         _terminate_process(process)
+        with _SERVERS_LOCK:
+            if _STARTED_SERVERS.get(port) is entry:
+                del _STARTED_SERVERS[port]
         raise
 
 
@@ -320,36 +430,77 @@ def _assert_requested_model(profile: ModelProfile, data: Mapping[str, Any]) -> N
     )
 
 
-def ensure_profile_available(profile: ModelProfile, *, start: bool = True) -> None:
-    """Validate a profile and optionally start its local GGUF server."""
+def _comparable_gguf_path(value: object) -> str | None:
+    """Compare local absolute path declarations without opening reported paths."""
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        return None
+    if value.startswith(("//", "\\")) or any(ord(char) < 32 for char in value):
+        return None
+    path = Path(value)
+    if not path.is_absolute() or path.suffix.casefold() != ".gguf" or ".." in path.parts:
+        return None
+    return os.path.normcase(os.path.normpath(value))
+
+
+def _reports_different_gguf_path(profile: ModelProfile) -> bool:
+    expected = _comparable_gguf_path(profile.gguf_path.strip())
+    if expected is None:
+        return False
+    endpoint, _, _ = _local_endpoint(profile)
+    try:
+        metadata = _http_json(endpoint + "/props", timeout=1.0)
+    except ModelRuntimeError:
+        return False  # Compatible older servers do not always expose this metadata.
+    reported = _comparable_gguf_path(metadata.get("model_path"))
+    # Even on loopback the server may be in a container with a different
+    # filesystem. Treat this as a diagnostic, never as proof of file identity.
+    return reported is not None and reported != expected
+
+
+def _validated_runtime_status(profile: ModelProfile, *, start: bool) -> dict[str, Any]:
+    """Return the same runtime snapshot used to validate the requested model."""
 
     if not profile.model.strip():
         raise ModelRuntimeError("Indica el nombre o alias del modelo.")
-    _local_endpoint(profile)
+    _, _, port = _local_endpoint(profile)
+    if profile.backend == "llama_cpp":
+        with _SERVERS_LOCK:
+            _live_server(profile, port)
     try:
         status = _runtime_status(profile)
     except ModelRuntimeError:
         status = None
-    if status is not None:
-        _assert_requested_model(profile, status)
-        return
-    if profile.backend == "llama_cpp" and profile.auto_start and start:
+    if status is None:
+        if profile.backend != "llama_cpp" or not (profile.auto_start and start):
+            raise ModelRuntimeError(
+                f"El backend {profile.backend} no responde en {profile.endpoint}."
+            )
         _start_llama_server(profile)
-        _assert_requested_model(profile, _runtime_status(profile, timeout=5.0))
-        return
-    raise ModelRuntimeError(
-        f"El backend {profile.backend} no está disponible en {profile.endpoint}."
-    )
+        status = _runtime_status(profile, timeout=5.0)
+    if profile.backend == "llama_cpp":
+        with _SERVERS_LOCK:
+            _live_server(profile, port)
+    _assert_requested_model(profile, status)
+    return status
+
+
+def ensure_profile_available(profile: ModelProfile, *, start: bool = True) -> None:
+    """Validate a profile and optionally start its local GGUF server."""
+    _validated_runtime_status(profile, start=start)
 
 
 def test_model_profile(profile: ModelProfile, *, start: bool = True) -> str:
     """Return a human-readable successful connection result or raise."""
 
-    ensure_profile_available(profile, start=start)
-    data = _runtime_status(profile, timeout=5.0)
+    data = _validated_runtime_status(profile, start=start)
     served = _served_model_ids(profile, data)
     backend = "Ollama" if profile.backend == "ollama" else "llama.cpp"
-    return f"{backend} conectado · {profile.model} ({len(served)} disponible/s)"
+    summary = f"{backend} conectado · {profile.model} ({len(served)} disponible/s)"
+    if profile.backend == "llama_cpp":
+        if _reports_different_gguf_path(profile):
+            return f"{summary} · el servidor declara una ruta distinta; GGUF no verificado"
+        return f"{summary} · solo alias comprobado; GGUF no verificado"
+    return summary
 
 
 def _reasoning_instruction(level: str) -> str:
@@ -629,6 +780,7 @@ def _synthesize(
     *,
     product: str,
     start_index: int = 1,
+    perform_review: bool = True,
 ) -> SemanticBatch:
     ensure_profile_available(profile)
     prompt, expected_ids = build_semantic_prompt(
@@ -647,7 +799,7 @@ def _synthesize(
     first = _validated_semantic_response(
         _generate_once(profile, system, prompt), expected_ids
     )
-    if profile.reasoning != "deep":
+    if profile.reasoning != "deep" or not perform_review:
         return first
 
     review = {
@@ -706,10 +858,10 @@ def enhance_ideas_with_model(
         }
     selected = originals[:MAX_SEMANTIC_CANDIDATES]
     try:
-        import time
         deadline = time.monotonic() + 30.0
         semantic_ideas: list[SemanticIdea] = []
         chunk_errors: list[str] = []
+        context_limit: LocalContextLimitError | None = None
         for offset in range(0, len(selected), SEMANTIC_BATCH_SIZE):
             if time.monotonic() > deadline:
                 chunk_errors.append("timeout global de 30s agotado")
@@ -724,6 +876,32 @@ def enhance_ideas_with_model(
                     start_index=offset + 1,
                 )
                 semantic_ideas.extend(batch.ideas)
+            except LocalContextLimitError as exc:
+                context_limit = exc
+                chunk_errors.append(str(exc))
+                # An explicit rejection means no completion was produced. Retry
+                # only once, on a smaller sample, and keep the original ranking.
+                if (
+                    profile.backend != "llama_cpp"
+                    or len(chunk) < 2
+                    or exc.available < 768
+                    or time.monotonic() > deadline
+                ):
+                    break
+                smaller = chunk[:min(2, len(chunk) // 2)]
+                snapshot = replace(
+                    profile,
+                    max_output_tokens=min(profile.max_output_tokens, exc.available // 3),
+                )
+                try:
+                    retry = _synthesize(
+                        query, smaller, snapshot, product=product, start_index=offset + 1,
+                        perform_review=False,
+                    )
+                    semantic_ideas.extend(retry.ideas)
+                except ModelRuntimeError as retry_error:
+                    chunk_errors.append(f"Muestra reducida: {retry_error}")
+                break
             except ModelRuntimeError as exc:
                 chunk_errors.append(f"lote {offset // SEMANTIC_BATCH_SIZE + 1}: {exc}")
         if not semantic_ideas:
@@ -756,6 +934,11 @@ def enhance_ideas_with_model(
         }
         if chunk_errors:
             metadata["error"] = "; ".join(chunk_errors)
+        if context_limit is not None:
+            metadata["context_limit"] = {
+                "requested_tokens": context_limit.requested,
+                "available_tokens": context_limit.available,
+            }
         return enhanced, metadata
     except ModelRuntimeError as exc:
         return originals, {
@@ -804,9 +987,11 @@ def enhance_criba_packet(
 
 
 def _stop_started_servers() -> None:
-    for process in list(_STARTED_SERVERS.values()):
-        _terminate_process(process)
-    _STARTED_SERVERS.clear()
+    with _SERVERS_LOCK:
+        entries = list(_STARTED_SERVERS.values())
+        _STARTED_SERVERS.clear()
+    for entry in entries:
+        _terminate_process(entry.process)
 
 
 atexit.register(_stop_started_servers)

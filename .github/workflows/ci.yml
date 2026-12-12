@@ -3,7 +3,8 @@ name: Monorepo CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, integration/cbs-autonomous, dot/cbs-audit33-integration-20261210]
+    paths-ignore: ['.caes/**']
   workflow_dispatch:
 
 permissions:
@@ -11,13 +12,17 @@ permissions:
 
 concurrency:
   group: monorepo-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/integration/cbs-autonomous' || github.ref == 'refs/heads/dot/cbs-audit33-integration-20261210' }}
 
 jobs:
   criba-blackforge:
-    name: CRIBA / BLACKFORGE
+    name: CRIBA / BLACKFORGE (${{ matrix.suite }})
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, remaining]
     defaults:
       run:
         working-directory: criba-blackforge
@@ -25,6 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: EEIMC-001 Policy presence check (gate)
         shell: bash
         working-directory: .
@@ -63,7 +69,15 @@ jobs:
         run: uv sync --project ../supra --all-extras --locked
       - name: Run CRIBA / BLACKFORGE tests
         shell: pwsh
-        run: uv run --locked pytest -q
+        env:
+          CBS_TEST_SUITE: ${{ matrix.suite }}
+        run: |
+          switch ($env:CBS_TEST_SUITE) {
+            'unit' { uv run --locked pytest -q tests/unit }
+            'remaining' { uv run --locked pytest -q --ignore=tests/unit }
+            default { throw 'Unexpected CRIBA test suite' }
+          }
+          exit $LASTEXITCODE
       - name: Enforce mypy baseline
         shell: pwsh
         run: uv run --locked python scripts/check_mypy_baseline.py
@@ -123,6 +137,10 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.11'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
         with:
           version: '0.11.28'
@@ -132,6 +150,9 @@ jobs:
       - name: Install locked dependencies
         shell: pwsh
         run: uv sync --all-extras --locked
+      - name: Run SUPRA web contract tests
+        shell: pwsh
+        run: node --test tests/supra_web.test.cjs
       - name: Run SUPRA tests
         shell: pwsh
         run: uv run --locked pytest -q --no-header

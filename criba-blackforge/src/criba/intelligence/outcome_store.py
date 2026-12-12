@@ -37,11 +37,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from ..profile_paths import profile_root
 
 # Canales de resultado admitidos, etiquetados por fuente (§12.2.3). Nunca se
 # mezclan en un único número: cada prior se calcula sobre UN canal.
@@ -89,8 +90,7 @@ _AGGREGATE_KEY = "__family__"
 
 
 def _default_store_path() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    return base / "CRIBA-Blackforge" / "outcomes" / "technique_outcomes.jsonl"
+    return profile_root() / "outcomes" / "technique_outcomes.jsonl"
 
 
 def _now() -> datetime:

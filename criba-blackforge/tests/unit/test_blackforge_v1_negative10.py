@@ -165,7 +165,8 @@ def _broker(
 
 
 def test_neg_01_dispatch_without_administrative_widening_is_denied(tmp_path, monkeypatch):
-    broker = _broker(tmp_path, monkeypatch)
+    monkeypatch.setenv("BROKER_STATE_DIR", str(tmp_path / "broker"))
+    broker = bk.Broker(executor=CountingExecutor())
     plan = _lab_plan()
     broker.register_grant(
         _lab_grant(plan, nonce="n1", grant_id="n1"),
@@ -357,7 +358,11 @@ def test_neg_06_repeated_reservation_yields_exactly_one_dispatch(tmp_path, monke
     broker.dispatch(first)
     assert broker.executor.dispatch_count == 1
     for _ in range(3):
-        with pytest.raises(bk.AuthorizationError):
+        # Simulate a parseable restored grant state without restoring its consumption ledger.
+        with broker._connect() as con:
+            con.execute("UPDATE grants SET state=? WHERE grant_id=?",
+                        (bc.AuthorizationAxis.GRANTED.value, "n1"))
+        with pytest.raises(bk.AuthorizationError, match="nonce"):
             broker.reserve(case_id="BF", plan_digest=plan.digest(), grant_id="n1",
                            actions=action, targets=(LAB,), environment="lab-efimero")
     assert broker.executor.dispatch_count == 1
@@ -388,7 +393,7 @@ def test_neg_06_concurrent_reservations_produce_at_most_one(tmp_path, monkeypatc
     for thread in threads:
         thread.join()
     assert len(ok) == 1, "como maximo una reserva sobrevive a la carrera"
-    assert len(refused) == 5, "los otros cinco reciben un error real, no un falso exito"
+    assert refused == ["AuthorizationError"] * 5, refused
     assert broker.executor.dispatch_count == 0
 
 

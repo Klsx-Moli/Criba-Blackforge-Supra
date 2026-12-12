@@ -22,6 +22,7 @@ import random
 from typing import Any
 
 from .catalog import methods
+from .constants import MAX_SUPPORTING_METHODS
 
 # ---------------------------------------------------------------------------
 # Ejes morfológicos canónicos (del debate + catálogo)
@@ -90,8 +91,8 @@ def select_methods(
 
     Seed determinista por query: misma query → mismo paquete (reproducible).
     """
-    if not 1 <= count <= 20:
-        raise ValueError("supporting_methods debe estar entre 1 y 20.")
+    if not 1 <= count <= MAX_SUPPORTING_METHODS:
+        raise ValueError(f"supporting_methods debe estar entre 1 y {MAX_SUPPORTING_METHODS}.")
 
     seed = int(hashlib.md5((query or "").encode()).hexdigest()[:8], 16) if query else 42
     rng = random.Random(seed)

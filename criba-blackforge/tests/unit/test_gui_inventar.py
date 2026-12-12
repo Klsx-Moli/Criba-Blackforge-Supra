@@ -50,6 +50,27 @@ def _drain_qt_pool(qapp):
     qapp.processEvents()
 
 
+@pytest.fixture
+def fake_unavailable_interpreter(monkeypatch) -> None:
+    """Keep the shared-service wiring tests independent of Hermes and network."""
+    from criba.interprete import seleccion
+
+    class UnavailableInterpreter:
+        backend = "openai_compatible"
+        provider = "synthetic"
+        model = "synthetic-model"
+
+        def operativo(self) -> tuple[bool, str]:
+            return False, "sin proveedor en la prueba"
+
+    def build(backend=None, *, model=None):
+        assert backend == "openai_compatible"
+        assert model is None
+        return UnavailableInterpreter()
+
+    monkeypatch.setattr(seleccion, "construir_interprete", build)
+
+
 def _sheet_stub(query: str) -> dict:
     return {
         "query": query,
@@ -84,7 +105,9 @@ def _sheet_stub(query: str) -> dict:
     }
 
 
-def test_inventar_button_runs_shared_service(qapp, tmp_path, monkeypatch) -> None:
+def test_inventar_button_runs_shared_service(
+    qapp, tmp_path, monkeypatch, fake_unavailable_interpreter
+) -> None:
     calls: list[str] = []
 
     def _fake_invent(query: str, **_kw: object) -> dict:
@@ -102,14 +125,7 @@ def test_inventar_button_runs_shared_service(qapp, tmp_path, monkeypatch) -> Non
         actions.on_nueva_idea_no_dialog(win, "permisos excesivos de un agente")
         qapp.processEvents()
         actions.on_inventar(win)
-        # on_inventar corre el servicio en QThreadPool: espera acotada.
-        for _ in range(1000):
-            qapp.processEvents()
-            if getattr(win, "invent_sheet", None) is not None:
-                break
-            QTest.qWait(10)
-
-        assert getattr(win, "invent_sheet", None) is not None
+        assert _wait_for_sheet(win) is not None, win.errorBannerText.text()
         assert calls == ["permisos excesivos de un agente"]
         summary = win.refs["ideaSummary"].text()
         assert "1 candidatos" in summary
@@ -122,32 +138,34 @@ def test_inventar_button_runs_shared_service(qapp, tmp_path, monkeypatch) -> Non
         win.close()
 
 
-def _wait_for_sheet(qapp, win, timeout_ms=10000):
-    """Esperar a que el worker entregue invent_sheet.
-
-    QTest.qWait no bombea señales cross-thread de Qt (el worker corre en
-    QThreadPool y emite 'done' desde otro hilo). Sin un event loop real la
-    señal nunca se procesa y el test queda colgado. Usar QEventLoop con
-    timeout explícito es la forma canónica de esperar en tests Qt.
-    """
+def _wait_for_sheet(win, timeout_ms=10000):
+    """Pump queued Qt callbacks until the worker produces a sheet or fails."""
     from PySide6.QtCore import QEventLoop, QTimer
 
-    loop = QEventLoop()
+    def finished():
+        return (
+            getattr(win, "invent_sheet", None) is not None
+            or not getattr(win, "_live_workers", [])
+        )
 
-    def _check():
-        if getattr(win, "invent_sheet", None) is not None:
-            loop.quit()
-
-    timer = QTimer()
-    timer.timeout.connect(_check)
-    timer.start(50)
-    QTimer.singleShot(timeout_ms, loop.quit)
-    loop.exec()
-    timer.stop()
+    if not finished():
+        loop = QEventLoop()
+        poll = QTimer(loop)
+        deadline = QTimer(loop)
+        poll.timeout.connect(lambda: loop.quit() if finished() else None)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        poll.start(20)
+        deadline.start(timeout_ms)
+        loop.exec()
+        poll.stop()
+        deadline.stop()
     return getattr(win, "invent_sheet", None)
 
 
-def test_inventar_passes_default_store_like_cli(qapp, tmp_path, monkeypatch) -> None:
+def test_inventar_passes_default_store_like_cli(
+    qapp, tmp_path, monkeypatch, fake_unavailable_interpreter
+) -> None:
     """Auditoría de la base: la GUI llamaba a invent() sin almacén de
     evidencia — la interpretación desde la interfaz perdía la evidencia
     local que la CLI sí entrega. El cableado debe ser idéntico."""
@@ -171,7 +189,7 @@ def test_inventar_passes_default_store_like_cli(qapp, tmp_path, monkeypatch) -> 
         actions.on_nueva_idea_no_dialog(win, "permisos excesivos de un agente")
         qapp.processEvents()
         actions.on_inventar(win)
-        assert _wait_for_sheet(qapp, win) is not None
+        assert _wait_for_sheet(win) is not None, win.errorBannerText.text()
         assert kwargs_captured.get("store") is sentinel
     finally:
         win.close()
@@ -199,12 +217,25 @@ def test_desarrollar_con_supra_prepara_dossier_pendiente(qapp, tmp_path, monkeyp
 
     sheet = _sheet_stub("permisos")
     sheet["entries"][0]["estado_interpretacion"] = "PROPUESTA"
-    sheet["entries"][0]["prueba_concreta"] = "medir reutilizaciones rechazadas"
+    sheet["entries"][0].update({
+        "hipotesis": "La validación reduce permisos reutilizados.",
+        "mecanismo": "El agente verifica la vigencia y bloquea reutilizaciones indebidas.",
+        "prueba_concreta": "medir reutilizaciones rechazadas",
+        "interpretacion_error": "",
+        "prueba": {
+            "metrica": "reutilizaciones rechazadas",
+            "baseline": "sin validación previa",
+            "umbral": "20% de reducción",
+            "condicion_fracaso": "sin reducción medida",
+            "alternativa_explicativa": "cambio de carga de trabajo",
+            "resultado_favorable_mecanismo": "rechazos aumentan",
+            "resultado_favorable_alternativa": "sin diferencia con baseline",
+        },
+    })
     sheet["ficha_bloqueo"] = {"bloqueo": "permisos reutilizables", "origen_bloqueo": "hipotesis"}
 
-    rutas = []
-    monkeypatch.setattr(sd, "guardar_dossier",
-                        lambda d, directory=None: (rutas.append(d), tmp_path / "d.jsonl")[1])
+    sheet["run_id"] = "gui-phase13-synthetic-run"
+    monkeypatch.setenv("SUPRA_ENDPOINT", "http://127.0.0.1:8000")
     monkeypatch.setattr(sd, "_dossiers_dir", lambda override=None: tmp_path)
 
     # El despacho SUPRA se sustituye por un resultado controlado: este test
@@ -213,7 +244,8 @@ def test_desarrollar_con_supra_prepara_dossier_pendiente(qapp, tmp_path, monkeyp
     # aserción (dependencia del orden de hilo) y la aserción sería flaky.
     dispatched: list[list[dict]] = []
 
-    def fake_execute(dossiers, client=None):
+    def fake_execute(dossiers, client=None, *, batch_id=None, expected_endpoint=None):
+        assert batch_id and expected_endpoint == "http://127.0.0.1:8000"
         dispatched.append(dossiers)
         return {
             "health": {"status": "ok", "service": "SUPRA"},
@@ -241,7 +273,8 @@ def test_desarrollar_con_supra_prepara_dossier_pendiente(qapp, tmp_path, monkeyp
         actions.on_desarrollar_supra(win)
 
         assert sheet["dossiers"] and sheet["dossiers"][0].startswith("dossier-")
-        dossier_guardado = rutas[0]
+        dossier_guardado = sd.cargar_dossier(sheet["dossiers"][0], tmp_path)
+        assert dossier_guardado is not None
         assert dossier_guardado["estado"] == "SUPRA_EJECUCION_PENDIENTE"
         assert dossier_guardado["prueba_discriminante"]["estado_prueba"] == "NO_EJECUTADA"
         assert dossier_guardado["prueba_discriminante"]["afirmacion_decisiva"]
@@ -266,6 +299,7 @@ def test_desarrollar_con_supra_prepara_dossier_pendiente(qapp, tmp_path, monkeyp
         assert dispatched, "el dossier nunca se despachó a SUPRA"
         summary = win.refs["ideaSummary"].text().upper()
         assert "MECANISMO CRIBA NO EJECUTADO: 1/1" in summary
+        assert "JOURNAL SIN RECIBO" in summary
         assert summary.count("EJECUTADO") > 0, "el resumen debe declarar el estado de ejecución"
         assert summary.count("NO EJECUTADO") == summary.count("EJECUTADO"), (
             f"B02: el resumen afirma ejecución del mecanismo CRIBA sin negarla -> {summary!r}"
@@ -278,10 +312,9 @@ def test_desarrollar_con_supra_prepara_dossier_pendiente(qapp, tmp_path, monkeyp
             assert claimed not in summary, (
                 f"B02: el resumen eleva un resultado NOT_VALIDATED a {claimed} -> {summary!r}"
             )
-        assert "SIN AISLAMIENTO ACREDITADO" in summary, (
-            f"B02: se perdió la marca de aislamiento no acreditado -> {summary!r}"
-        )
-        assert "SUPRA bloqueado" in win.refs["ideaEstadoChip"].text()
+        # A mocked worker has not committed a journal receipt, so the
+        # UI must not promote even its declared BLOCKED/completion values.
+        assert "SUPRA · journal sin recibo" in win.refs["ideaEstadoChip"].text()
 
         # sin propuesta no hay dossier y hay aviso honesto
         sheet2 = _sheet_stub("x")
@@ -322,8 +355,8 @@ def test_supra_result_ui_does_not_call_planning_receipt_criba_execution(qapp) ->
             },
         )
         summary = win.refs["ideaSummary"].text()
-        assert "SUPRA workflow" in summary
+        assert "journal SIN RECIBO" in summary
         assert "mecanismo CRIBA NO EJECUTADO: 1/1" in summary
-        assert "SUPRA bloqueado" in win.refs["ideaEstadoChip"].text()
+        assert "SUPRA · journal sin recibo" in win.refs["ideaEstadoChip"].text()
     finally:
         win.close()

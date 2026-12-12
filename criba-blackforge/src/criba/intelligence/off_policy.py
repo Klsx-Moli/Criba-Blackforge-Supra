@@ -33,13 +33,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
 import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+from ..profile_paths import profile_root
 
 # Líneas malformadas del log se excluyen con RuntimeWarning (patrón dossier):
 # el aprendizaje nunca se rompe por historial ambiguo.
@@ -51,8 +52,7 @@ RESEARCH_ONLY = True
 
 
 def _default_log_path() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    return base / "CRIBA-Blackforge" / "outcomes" / "policy_decisions.jsonl"
+    return profile_root() / "outcomes" / "policy_decisions.jsonl"
 
 
 @dataclass(frozen=True)

@@ -17,12 +17,17 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .dossier import export_full_html_dossier
+from .dossier import candidate_score_labels, export_full_html_dossier
 from .mcp_handler import handle_mcp_jsonrpc_request
 from .models import current_authoritative_execution
 from .providers import ProviderError, get_provider, provider_names
 from .runner import TaskmasterRunner, taskmaster_runner
-from .state import DuplicateProjectError, ProjectStateLoadError, state_manager
+from .state import (
+    DuplicateProjectError,
+    ProjectStateLoadError,
+    StaleProjectSnapshotError,
+    state_manager,
+)
 
 logger = logging.getLogger("supra_agentic.service")
 MAX_MCP_BODY_SIZE = 8 * 1024 * 1024
@@ -514,11 +519,21 @@ def _is_exact_criba_retry(req: CreateProjectRequest, existing: Any) -> bool:
     )
 
 
+def _durable_project_or_conflict(project_id: str) -> Any:
+    """Never replay or export memory-only or divergent state as a durable result."""
+    try:
+        return state_manager.get_project_for_durable_read(project_id)
+    except StaleProjectSnapshotError as exc:
+        raise HTTPException(
+            status_code=409, detail="Durable project unavailable or divergent."
+        ) from exc
+
+
 def _idempotent_replay_response(req: CreateProjectRequest) -> Response | None:
     """Resolve a known project before any provider/workflow side effects."""
     if req.project_id is None:
         return None
-    existing = state_manager.get_project(req.project_id)
+    existing = _durable_project_or_conflict(req.project_id)
     if existing is None:
         return None
     if not _is_exact_criba_retry(req, existing):
@@ -653,7 +668,7 @@ def create_and_run_project(req: CreateProjectRequest, request: Request) -> dict[
         return _project_execution_payload(posture)
     except DuplicateProjectError as exc:
         if req.project_id is not None and req.criba_dossier is not None:
-            existing = state_manager.get_project(req.project_id)
+            existing = _durable_project_or_conflict(req.project_id)
             if existing is not None and _is_exact_criba_retry(req, existing):
                 if existing.stage.value == "FAILED":
                     return _failed_project_response(existing, idempotent_replay=True)
@@ -670,6 +685,10 @@ def create_and_run_project(req: CreateProjectRequest, request: Request) -> dict[
                     media_type="application/json",
                 )
         raise HTTPException(status_code=409, detail="project_id already exists.") from exc
+    except StaleProjectSnapshotError as exc:
+        raise HTTPException(
+            status_code=409, detail="Project snapshot changed; inspect current state before retrying."
+        ) from exc
     except Exception as exc:
         logger.error("Project execution failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Project execution failed.") from exc
@@ -702,11 +721,33 @@ def generate_with_provider(req: GenerateRequest, request: Request) -> dict[str, 
     }
 
 
-@app.get("/api/v1/projects", tags=["Taskmaster"])
-def list_projects(request: Request, limit: int = 20) -> dict[str, Any]:
-    """List recent Taskmaster projects."""
+@app.get(
+    "/api/v1/projects",
+    tags=["Taskmaster"],
+    openapi_extra={"parameters": [{
+        "name": "limit", "in": "query", "required": False,
+        "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+    }]},
+)
+def list_projects(request: Request) -> dict[str, Any]:
+    """List recent Taskmaster projects (limit 1–50, default 20)."""
+    # Parse after checking authority. FastAPI's integer validation would
+    # otherwise reject a malformed query before the private-read guard.
     _require_project_read_authority(request)
-    projects, storage_errors = state_manager.list_projects_with_errors(limit=limit)
+    requested = request.query_params.getlist("limit")
+    limit = requested[0] if requested else "20"
+    if len(requested) > 1 or not (1 <= len(limit) <= 2 and limit.isascii() and limit.isdecimal()):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Project list limit must be an integer between 1 and 50.",
+        )
+    count_limit = int(limit)
+    if not 1 <= count_limit <= 50:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Project list limit must be an integer between 1 and 50.",
+        )
+    projects, storage_errors = state_manager.list_projects_with_errors(limit=count_limit)
     return {
         "status": "success",
         "count": len(projects),
@@ -716,7 +757,9 @@ def list_projects(request: Request, limit: int = 20) -> dict[str, Any]:
 
 
 @app.get("/api/v1/projects/{project_id}", tags=["Taskmaster"])
-def get_project_posture(project_id: str, request: Request) -> dict[str, Any]:
+def get_project_posture(
+    project_id: str, request: Request, artifact_only: bool = False,
+) -> dict[str, Any]:
     """Retrieve full project telemetry and deliverable ledger.
 
     This is the read path a consumer uses to reconstruct state after a
@@ -734,9 +777,16 @@ def get_project_posture(project_id: str, request: Request) -> dict[str, Any]:
     instead of refusing an answer that is true.
     """
     _require_project_read_authority(request)
-    posture, source, artifact_status, artifact_error_kind = (
-        state_manager.get_project_with_provenance(project_id)
-    )
+    if artifact_only:
+        posture, source, artifact_status, artifact_error_kind = (
+            state_manager.get_project_with_provenance(project_id, artifact_only=True)
+        )
+        if artifact_status == "DIVERGES_FROM_CACHE":
+            raise HTTPException(status_code=409, detail="Persisted project diverges from cache.")
+    else:
+        posture, source, artifact_status, artifact_error_kind = (
+            state_manager.get_project_with_provenance(project_id)
+        )
     if not posture:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
     return {
@@ -744,6 +794,7 @@ def get_project_posture(project_id: str, request: Request) -> dict[str, Any]:
         "status_source": source,
         "persisted_artifact_status": artifact_status,
         "persisted_artifact_error_kind": artifact_error_kind,
+        **({"artifact_read_contract": "supra-artifact-read/1"} if artifact_only else {}),
     }
 
 
@@ -799,7 +850,7 @@ def example_quick_run(request: Request) -> dict[str, Any]:
             allow_disruptive=True,
         )
     except DuplicateProjectError as exc:
-        existing = state_manager.get_project(_QUICK_RUN_PROJECT_ID)
+        existing = _durable_project_or_conflict(_QUICK_RUN_PROJECT_ID)
         if existing is None:  # pragma: no cover - lost race; report honestly
             raise HTTPException(
                 status_code=409, detail="example project is already being created."
@@ -862,7 +913,7 @@ async def mcp_jsonrpc_endpoint(request: Request) -> dict[str, Any]:
 def export_technical_dossier(project_id: str, request: Request) -> dict[str, Any]:
     """Export a markdown technical dossier of the completed project."""
     _require_project_read_authority(request)
-    posture = state_manager.get_project(project_id)
+    posture = _durable_project_or_conflict(project_id)
     if not posture:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
 
@@ -870,9 +921,10 @@ def export_technical_dossier(project_id: str, request: Request) -> dict[str, Any
     cand = posture.selected_candidate
     ver = posture.verification
     out = posture.final_output
+    feasibility, divergence = candidate_score_labels(cand)
     confidence_text = f"{ver.confidence_score:.2f}" if ver else "N/A"
     verification_text = ver.verdict if ver else "NOT_EVALUATED"
-    verification_scope = ver.verification_scope if ver else "TEXTUAL_STRATEGY_COVERAGE"
+    verification_scope = ver.verification_scope if ver else "NOT_EVALUATED"
     h0_text = out.get("null_hypothesis_h0", "NOT_SPECIFIED") if out else "NOT_SPECIFIED"
     h0_status = out.get("h0_evaluation_status", "NOT_EVALUATED") if out else "NOT_EVALUATED"
     scientific_status = out.get("scientific_status", "NOT_VALIDATED") if out else "NOT_VALIDATED"
@@ -905,7 +957,7 @@ def export_technical_dossier(project_id: str, request: Request) -> dict[str, Any
             f"- **Pathway:** {cand.pathway_name if cand else 'N/A'}",
             f"- **Paradigm:** `{cand.paradigm_type if cand else 'N/A'}`",
             f"- **Hypothesis:** {cand.hypothesis if cand else 'N/A'}",
-            f"- **Feasibility:** {cand.feasibility_score if cand else 0.0:.2f} | **Divergence:** {cand.divergence_score if cand else 0.0:.2f}",
+            f"- **Feasibility:** {feasibility} | **Divergence:** {divergence}",
             "",
             "## 3. Strategy Coverage & Restricted Execution Telemetry",
             f"- **Coverage Verdict:** `{verification_text}` (Coverage fraction: {confidence_text})",
@@ -936,7 +988,7 @@ def export_technical_dossier(project_id: str, request: Request) -> dict[str, Any
 def export_html_dossier_route(project_id: str, request: Request) -> HTMLResponse:
     """Export a self-contained HTML specification with embedded SVG architecture."""
     _require_project_read_authority(request)
-    posture = state_manager.get_project(project_id)
+    posture = _durable_project_or_conflict(project_id)
     if not posture:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
     html_content = export_full_html_dossier(posture)

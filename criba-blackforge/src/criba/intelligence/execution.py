@@ -17,6 +17,8 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ..profile_paths import profile_root
+
 from .contracts import EvidenceDocument, EvidenceFragment
 from .registry import Technique, TechniqueRegistry
 
@@ -168,14 +170,11 @@ def _graph_call(class_path: str, *, required: tuple[str, ...] = (),
                 optional: dict[str, Any] | None = None) -> InputAdapter:
     """Operadores de grafo: instancia sobre IntelligenceStore (db_path opcional)."""
     def adapter(problem: str, params: Mapping[str, Any], _docs: list[EvidenceDocument]):
-        import os
         from importlib import import_module
-        from pathlib import Path as _Path
 
         module_name, class_name = class_path.rsplit(".", 1)
         db_path = params.get("db_path") or (
-            _Path(os.environ.get("LOCALAPPDATA") or __import__("pathlib").Path.home())
-            / "CRIBA-Blackforge" / "intelligence.sqlite3"
+            profile_root() / "intelligence.sqlite3"
         )
         from .graph.store import SQLiteKnowledgeGraphStore
 
@@ -377,7 +376,24 @@ def execute_technique(
             "usar la API Python del operador"
         )
     operator_ref, adapt = adapter
-    args, kwargs = adapt(problem or "", params or {}, list(documents or []))
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    if technique_id == "T057" and params is not None and "tradeoff" in params:
+        tradeoff = params["tradeoff"]
+        if not isinstance(tradeoff, Mapping) or tradeoff.keys() != {"improve", "protect"}:
+            raise ValueError("tradeoff debe declarar exactamente improve y protect")
+        operator_ref = "criba.intelligence.invention.triz.prepare_declared_tradeoff"
+        args, kwargs = (), {
+            "problem": problem,
+            "improve": tradeoff["improve"],
+            "protect": tradeoff["protect"],
+            "principle_numbers": params.get("principle_numbers"),
+        }
+    elif technique_id == "T057" and params is not None and "principle_numbers" in params:
+        operator_ref = "criba.intelligence.invention.triz.prepare_triz_selection"
+        args, kwargs = (problem or "", params["principle_numbers"]), {}
+    else:
+        args, kwargs = adapt(problem or "", params or {}, list(documents or []))
     if operator_ref.startswith("composite:"):
         output = _run_composite(operator_ref, args, kwargs)
     else:

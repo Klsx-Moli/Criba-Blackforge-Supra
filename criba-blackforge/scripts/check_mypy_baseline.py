@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "ci" / "mypy_baseline.json"
 ERROR_RE = re.compile(
-    r"^(?P<path>.+?):(?P<line>\d+): error: (?P<message>.*?)  \[(?P<code>[A-Za-z0-9_-]+)\]$"
+    r"^(?P<path>.+?):(?P<line>\d+)(?::\d+)?: error: (?P<message>.*?)  \[(?P<code>[A-Za-z0-9_-]+)\]$"
 )
 
 
@@ -56,6 +56,19 @@ def main() -> int:
         return proc.returncode or 2
 
     current = _fingerprints(proc.stdout)
+    # Exit 1 is a failure unless every diagnostic is accounted for.
+    # A config error, crash or changed output format must not become green.
+    if proc.returncode == 1:
+        summaries = re.findall(r"^Found (\d+) errors? in ", proc.stdout, re.MULTILINE)
+        error_lines = [line for line in proc.stdout.splitlines() if ": error:" in line]
+        if (
+            not current
+            or len(summaries) != 1
+            or int(summaries[0]) != sum(current.values())
+            or len(error_lines) != sum(current.values())
+        ):
+            print("Unaccounted mypy failure; refusing to pass debt gate", file=sys.stderr)
+            return 1
     regressions = current - allowed
     removed = allowed - current
 

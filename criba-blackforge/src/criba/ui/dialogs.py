@@ -1,10 +1,13 @@
 """Diálogos de la pantalla principal (S2 captura, S7 historial, S10 teaser)."""
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from typing import Any
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -12,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -19,7 +23,7 @@ from PySide6.QtWidgets import (
 
 
 def ask_problem(win: Any) -> str | None:
-    """Captura del problema base (botón 1, Nueva idea)."""
+    """Return a nonblank problem, or None when the operator closes or cancels."""
     dlg = QDialog(win)
     dlg.setWindowTitle("Nueva idea — Problema base")
     dlg.setMinimumSize(560, 300)
@@ -28,30 +32,138 @@ def ask_problem(win: Any) -> str | None:
     title = QLabel("DEFINE EL PROBLEMA BASE")
     title.setObjectName("sectionTitle")
     lay.addWidget(title)
-    desc = QLabel("Describe el reto central a resolver. El motor generará "
-                  "ideas con los 16 operadores sobre este problema.")
+    desc = QLabel("Describe el reto central. Intro añade una línea; "
+                  "Ctrl+Intro confirma el problema.")
     desc.setObjectName("sectionDesc")
     desc.setWordWrap(True)
     lay.addWidget(desc)
     editor = QTextEdit()
+    editor.setObjectName("problemEditor")
+    editor.setAccessibleName("Problema base")
+    editor.setAcceptRichText(False)
+    editor.setTabChangesFocus(True)
     editor.setPlaceholderText("Ej.: Reducir el tiempo de auditoría de "
                               "dependencias sin añadir servicios externos…")
     lay.addWidget(editor, 1)
+    error = QLabel("Escribe el problema base antes de definirlo.")
+    error.setObjectName("problemInputError")
+    error.setWordWrap(True)
+    error.hide()
+    lay.addWidget(error)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                | QDialogButtonBox.StandardButton.Cancel)
     ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
     ok.setText("Definir problema")
     ok.setObjectName("primary")
+    ok.setToolTip("Definir problema (Ctrl+Intro)")
     cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
     cancel.setText("Cancelar")
     cancel.setObjectName("ghost")
-    buttons.accepted.connect(dlg.accept)
+    accepted_problem: str | None = None
+
+    def submit() -> None:
+        nonlocal accepted_problem
+        text = editor.toPlainText().strip()
+        if not text:
+            error.show()
+            editor.setAccessibleDescription(error.text())
+            editor.setFocus()
+            return
+        accepted_problem = text
+        dlg.accept()
+
+    def clear_error() -> None:
+        if not error.isHidden() and editor.toPlainText().strip():
+            error.hide()
+            editor.setAccessibleDescription("")
+
+    buttons.accepted.connect(submit)
     buttons.rejected.connect(dlg.reject)
+    editor.textChanged.connect(clear_error)
+    for sequence in ("Ctrl+Return", "Ctrl+Enter"):
+        shortcut = QShortcut(QKeySequence(sequence), dlg)
+        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(submit)
     lay.addWidget(buttons)
+    editor.setFocus()
     if dlg.exec() != QDialog.DialogCode.Accepted:
         return None
-    text = editor.toPlainText().strip()
-    return text or None
+    return accepted_problem
+
+
+def is_blackforge_history(packet: dict[str, Any]) -> bool:
+    selected = packet.get("selected_current")
+    return packet.get("schema") == "blackforge_headless_packet" or (
+        isinstance(selected, dict) and selected.get("id") == "blackforge"
+    )
+
+
+def verify_blackforge_history(session: dict[str, Any]) -> None:
+    """Check archive identity, not authorization or scientific validity."""
+    packet = session["packet"]
+    if not isinstance(packet, dict) or not is_blackforge_history(packet):
+        raise ValueError("Formato histórico BLACKFORGE no reconocido.")
+    modern = packet.get("schema") == "blackforge_headless_packet"
+    ident = packet.get("session_id" if modern else "activation_id")
+    query = packet.get("query" if modern else "original_query")
+    ideas = packet.get("ideas")
+    if not isinstance(ident, str) or not ident or ident != session.get("id"):
+        raise ValueError("Identidad histórica BLACKFORGE contradictoria.")
+    if (not isinstance(query, str) or not query.strip()
+            or query != session.get("query")
+            or hashlib.sha256(query.encode("utf-8")).hexdigest() != session.get("query_hash")):
+        raise ValueError("Problema histórico BLACKFORGE contradictorio.")
+    if modern and (not isinstance(packet.get("status"), str)
+                   or not packet["status"].strip() or packet["status"] != session.get("status")):
+        raise ValueError("Estado histórico BLACKFORGE contradictorio.")
+    if not isinstance(ideas, list) or not all(isinstance(idea, dict) for idea in ideas):
+        raise ValueError("Colección histórica BLACKFORGE inválida.")
+
+
+def show_blackforge_history(win: Any, packet: dict[str, Any]) -> None:
+    """View the exact archived report; never generate or authorize work."""
+    dlg = QDialog(win)
+    dlg.setWindowTitle("BLACKFORGE · Informe histórico")
+    dlg.resize(840, 620)
+    lay = QVBoxLayout(dlg)
+    notice = QLabel("Solo lectura · Informe archivado. No se ha regenerado, "
+                    "validado científicamente ni autorizado ninguna ejecución.")
+    notice.setWordWrap(True)
+    lay.addWidget(notice)
+    report = QTextEdit()
+    report.setReadOnly(True)
+    report.setPlainText(json.dumps(packet, ensure_ascii=False, indent=2))
+    lay.addWidget(report, 1)
+    close = QPushButton("Cerrar")
+    close.clicked.connect(dlg.accept)
+    lay.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+    dlg.exec()
+
+
+def criba_history_fingerprint(packet: dict[str, Any]) -> str:
+    """Fingerprint an immutable archived packet, not its mutable view state."""
+    canonical = json.dumps(packet, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_criba_history(session: dict[str, Any]) -> tuple[str, str]:
+    """Bind the deterministic document to its SQLite row before activating it."""
+    packet = session["packet"]
+    ident, query = packet.get("activation_id"), packet.get("original_query")
+    current = packet.get("selected_current")
+    if (
+        not isinstance(ident, str) or not ident.strip()
+        or ident != session.get("id")
+        or not isinstance(query, str) or not query.strip()
+        or query != session.get("query")
+        or hashlib.sha256(query.encode("utf-8")).hexdigest() != session.get("query_hash")
+        or not isinstance(current, dict)
+        or not isinstance(current.get("id"), str) or not current["id"].strip()
+        or current["id"] != session.get("current_id")
+    ):
+        raise ValueError("Identidad del paquete CRIBA contradictoria con la sesión archivada.")
+    return ident, criba_history_fingerprint(packet)
 
 
 def show_history(win: Any) -> dict[str, Any] | None:
@@ -94,9 +206,32 @@ def show_history(win: Any) -> dict[str, Any] | None:
                 return
             try:
                 session = win.store.get(item.data(Qt.ItemDataRole.UserRole))
-            except ValueError:
+                packet = session.get("packet")
+                if not isinstance(packet, dict):
+                    raise ValueError("El paquete histórico no es un objeto.")
+                config = session.get("config")
+                archival = (
+                    isinstance(config, dict)
+                    and config.get("kind") == "invention_sheet"
+                ) or packet.get("kind") == "invention_sheet"
+                verified_criba = None
+                if archival:
+                    from ..invention_lineage import verify_archived_invention
+
+                    verify_archived_invention(session)
+                elif is_blackforge_history(packet) or session.get("current_id") == "blackforge":
+                    verify_blackforge_history(session)
+                else:
+                    verified_criba = verify_criba_history(session)
+            except (TypeError, ValueError, OSError, RecursionError, sqlite3.Error) as exc:
+                QMessageBox.warning(
+                    dlg, "Historial no verificable",
+                    f"No se puede activar esta sesión: {exc}",
+                )
                 return
-            result["packet"] = session["packet"]
+            result["packet"] = packet
+            if verified_criba is not None:
+                result["verified_criba_archive"] = verified_criba
             dlg.accept()
 
         load_btn.clicked.connect(_load)
@@ -317,7 +452,11 @@ def show_tecnicas(win: Any) -> None:
     params_txt = QTextEdit()
     params_txt.setPlaceholderText(
         'Parámetros canónicos JSON (opcional), p. ej.\n'
-        '{"dimensions": {"a": ["x", "y"], "b": ["1", "2"]}}')
+        '{"dimensions": {"a": ["x", "y"], "b": ["1", "2"]}}\n'
+        'TRIZ (T057): {"principle_numbers": [23, 3]}\n'
+        'Contrapartida manual (sin detección ni matriz):\n'
+        '{"principle_numbers":[23,3],"tradeoff":'
+        '{"improve":"Reducir peso","protect":"Conservar rigidez"}}')
     params_txt.setMaximumHeight(90)
     btn = QPushButton("Ejecutar técnica")
     btn.setObjectName("primary")
@@ -332,10 +471,14 @@ def show_tecnicas(win: Any) -> None:
         raw = params_txt.toPlainText().strip()
         if raw:
             try:
-                params = _json.loads(raw)
+                parsed = _json.loads(raw)
             except ValueError as exc:
                 out.setPlainText(f"Error: params JSON inválido — {exc}")
                 return
+            if not isinstance(parsed, dict):
+                out.setPlainText("Error: los parámetros deben ser un objeto JSON")
+                return
+            params = parsed
         try:
             outcome = execute_technique(
                 registry, tid, problema.text().strip(), params=params)

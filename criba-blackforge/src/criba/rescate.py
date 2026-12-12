@@ -32,11 +32,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+from .profile_paths import profile_root
 
 # Evaluador inyectable: (mecanismo, contexto) -> puntuación comparable [0,1].
 # Debe ser DETERMINISTA para la reproducibilidad del veredicto. Sin ella, toda
@@ -49,8 +50,7 @@ def _now_iso() -> str:
 
 
 def _default_rescate_path() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    return base / "CRIBA-Blackforge" / "rescate" / "bloqueos.jsonl"
+    return profile_root() / "rescate" / "bloqueos.jsonl"
 
 
 @dataclass(frozen=True)

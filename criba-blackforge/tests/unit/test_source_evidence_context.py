@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -277,3 +278,125 @@ def test_engine_flag_off_does_not_open_evidence_database(monkeypatch):
 
     monkeypatch.setattr("criba.intelligence.refresh.default_store", fail)
     assert build_interprete_block("registro", [IDEA], {}) == {"applied": False}
+
+
+def test_shadow_click_persists_evidence_and_delivers_it_to_proposal(tmp_path, monkeypatch):
+    import socket
+    from pathlib import Path
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from criba.intelligence import refresh
+    from criba.ui import actions
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "shadow_ui"))
+    from shadow_window import ShadowWindow
+
+    def wait_for_report(predicate):
+        loop = QEventLoop()
+        poll, deadline = QTimer(loop), QTimer(loop)
+        deadline.setSingleShot(True)
+        poll.timeout.connect(lambda: loop.quit() if predicate() else None)
+        deadline.timeout.connect(loop.quit)
+        poll.start(20)
+        deadline.start(10000)
+        if not predicate():
+            loop.exec()
+        assert predicate(), "No llego el informe de fuentes"
+
+    def deny(*a, **kw):
+        raise AssertionError("Unexpected network I/O in controlled test")
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny)
+    monkeypatch.setattr(socket, "getaddrinfo", deny)
+    monkeypatch.setattr(refresh, "profile_root", lambda: tmp_path / "intelligence")
+    monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "models.json"))
+    query = "registro citas"
+    doc = EvidenceDocument(
+        doc_id="doi:shadow-click-synthetic",
+        source_id="crossref", title="Registro de citas y recordatorios",
+        abstract="Los recordatorios reducen retornos al registro de citas.",
+        url="https://example.test/recordatorios",
+        provenance=ProvenanceRecord("crossref", retrieved_at="2026-10-05T08:00:00Z"),
+    )
+    calls: list[str] = []
+    failing = False
+
+    class Source:
+        def source_id(self):
+            return "crossref"
+        def search(self, query, limit=5):
+            calls.append(query)
+            if failing:
+                return SourceQueryResult("crossref", query, False, error="HTTP 503 synthetic")
+            return SourceQueryResult("crossref", query, True, documents=[doc])
+
+    monkeypatch.setattr(refresh, "_build_profile", lambda *a, **kw: [Source()])
+    app = QApplication.instance() or QApplication([])
+    win = ShadowWindow(database=str(tmp_path / "shadow.sqlite3"))
+    try:
+        win.show()
+        actions.on_nueva_idea_no_dialog(win, query)
+        for expected_key in ("nuevos", "duplicados", "errores"):
+            failing = expected_key == "errores"
+            prior = win.sources_report
+            btn = win.topcards.btn_act
+            assert btn.isEnabled()
+            btn.click()
+            assert not btn.isEnabled()
+            wait_for_report(
+                lambda prior=prior: win.sources_report is not None
+                and win.sources_report is not prior
+            )
+            report = win.sources_report
+            assert report["state"] == ("error" if failing else "success"), report["state"]
+            assert report["totals"][expected_key] == 1, report["totals"]
+            assert report["report_persisted"] and btn.isEnabled()
+        assert calls == [query] * 3
+        # Storage can fail outside the source report. A successful retry must
+        # retract that worker's banner, without hiding a newer unrelated error.
+        failing = False
+        for unrelated in (False, True):
+            with patch.object(
+                actions, "_refresh_store", side_effect=RuntimeError("storage unavailable"),
+            ):
+                btn.click()
+                wait_for_report(btn.isEnabled)
+            assert not win.errorBanner.isHidden()
+            assert "storage unavailable" in win.errorBannerText.text()
+            if unrelated:
+                actions.show_error(win, "SUPRA", "independent failure")
+            prior = win.sources_report
+            btn.click()
+            wait_for_report(lambda prior=prior: btn.isEnabled() and win.sources_report is not prior)
+            assert win.sources_report["state"] == "success"
+            assert win.errorBanner.isHidden() == (not unrelated)
+            if unrelated:
+                assert "independent failure" in win.errorBannerText.text()
+    finally:
+        win.close()
+        app.processEvents()
+
+    corpus = IntelligenceStore(tmp_path / "intelligence" / "intelligence.sqlite3")
+    try:
+        evidence = retrieve_evidence_context(query, corpus)
+        assert any(d["doc_id"] == doc.doc_id for d in evidence["documents"])
+        sent = _transport(monkeypatch)
+        interpreter = oc.OpenAICompatibleInterpreter(model="test-model")
+
+        def propose(q, idea, domain, evidence=None):
+            return _default_proponer(q, idea, domain, evidence=evidence, interprete=interpreter)
+
+        sheet = invent(
+            query, seed=3, rounds=1, batch_size=4, top=1, sources=[],
+            store=corpus, history_storage=False, proponer=propose,
+        )
+        assert sheet["entries"][0]["estado_interpretacion"] == "PROPUESTA"
+        assert len(sent) == 2
+        for payload in sent:
+            assert doc.doc_id in payload["messages"][1]["content"]
+        assert sheet["entries"][0]["evidence_delivered"][0]["doc_id"] == doc.doc_id
+    finally:
+        corpus.close()

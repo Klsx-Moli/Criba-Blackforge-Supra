@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from supra_agentic.anti_goodhart.trace import seal_public_posture, sealed_trace_record
+from supra_agentic.models import ProjectPosture, verification_binding_matches
 from supra_agentic.runner import TaskmasterRunner
 from supra_agentic.state import state_manager
 
@@ -80,7 +82,33 @@ def _semantic_value(value: Any) -> Any:
 def _normalized_public(posture: dict[str, Any]) -> dict[str, Any]:
     """Normalize complete decisional semantics while removing run-ephemeral data."""
 
-    normalized = _semantic_value(posture)
+    # Revision identifiers and binding digests are intentionally run-specific.
+    # Do NOT discard their authority: first independently revalidate the raw
+    # report against the complete posture. Only a valid binding is projected
+    # to its version/generation; malformed or stale bindings retain their bytes.
+    comparable = copy.deepcopy(posture)
+    revision = comparable.get("candidate_revision")
+    report = comparable.get("verification")
+    binding = report.get("verification_binding") if isinstance(report, dict) else None
+    if binding is not None:
+        try:
+            parsed = ProjectPosture.model_validate(posture)
+            valid = (
+                parsed.verification is not None
+                and parsed.verification.model_dump(mode="json") == report
+                and verification_binding_matches(parsed, parsed.verification)
+            )
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if valid and isinstance(report, dict):
+            report["verification_binding"] = {
+                "version": binding["version"],
+                "generation": binding["generation"],
+                "binding_validated": True,
+            }
+    if isinstance(revision, str) and re.fullmatch(r"revision-[0-9a-f]{32}", revision):
+        comparable["candidate_revision"] = "RUN_SCOPED_REVISION"
+    normalized = _semantic_value(comparable)
     if not isinstance(normalized, dict):
         raise TypeError("normalized SUPRA posture must be an object")
     return normalized

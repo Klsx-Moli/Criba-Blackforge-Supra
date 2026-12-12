@@ -166,8 +166,11 @@ def build_ranking_card(t: Tokens, refs: dict[str, Any]) -> QFrame:
     refs["rankingTabs"].setExpanding(False)
     refs["rankingTabs"].setDrawBase(False)
     lay.addWidget(refs["rankingTabs"])
-    refs["rankingModel"] = RankingModel()
-    refs["rankingProxy"] = RankingFilterProxy()
+    # Propiedad Qt: modelo y proxy son hijos de la tarjeta, así su destructor
+    # C++ corre en el hilo GUI con ella y no en el hilo donde el GC cíclico de
+    # Python libere el envoltorio (ver CandidatesWidget en shadow_window.py).
+    refs["rankingModel"] = RankingModel(card)
+    refs["rankingProxy"] = RankingFilterProxy(card)
     refs["rankingProxy"].setSourceModel(refs["rankingModel"])
     table = QTableView()
     table.setObjectName("rankingTable")

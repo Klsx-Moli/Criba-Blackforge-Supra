@@ -64,8 +64,9 @@ def _set_score_display(label: Any, value: Any) -> None:
     El contrato canónico escribe "—" cuando no hay evaluación; en la composición
     shadow eso se muestra como "No evaluado" (nunca 0 ni un valor inventado).
     """
-    text = str(value or "").strip()
-    label.setText(_t("shadow.no_evaluado") if text in ("", "—", "-") else text)
+    text = "" if value is None else str(value).strip()
+    absent = text.casefold() in ("", "—", "-", "sin evaluar")
+    label.setText(_t("shadow.no_evaluado") if absent else text)
 
 # Cabeceras de columna de la composición CRIBA_UI_FINAL (la tabla del shadow).
 # RankingModel.canonical COLUMNS queda intacto; sólo se traduce la cabecera.
@@ -156,7 +157,7 @@ class _ValueSink:
 class _ScoreSink:
     """Equivalente mínimo del scoreGauge antiguo (sin gauge en la composición)."""
 
-    def __init__(self, on_score: Callable[[float], None] | None = None) -> None:
+    def __init__(self, on_score: Callable[[float | None], None] | None = None) -> None:
         self.score: float | None = None
         self.percentile: str | None = None
         self._on_score = on_score
@@ -167,9 +168,9 @@ class _ScoreSink:
     def hide(self) -> None:
         pass
 
-    def set_score(self, value: float, animate: bool = True) -> None:
+    def set_score(self, value: float | None, animate: bool = True) -> None:
         del animate
-        self.score = float(value)
+        self.score = None if value is None else float(value)
         if self._on_score is not None:
             self._on_score(self.score)
 
@@ -288,7 +289,7 @@ class ShadowActionContext:
             "ideaEstadoChip": cand.detail_chip,
             # score real de la tarjeta "Evaluación interna"
             "scoreGauge": _ScoreSink(
-                on_score=lambda v: tc.score_val.setText(f"{v:.2f}")),
+                on_score=lambda v: _set_score_display(tc.score_val, None if v is None else f"{v:.2f}")),
             "mOperadores": _ValueSink(),
             "mIdeas": _ValueSink(
                 on_value=lambda v: _set_candidate_count(tc.cand_label, v)),
@@ -316,6 +317,7 @@ class ShadowActionContext:
             "actualizarFuentesBtn": tc.btn_act,
             "sourcesProgress": tc.sources_progress,
             "sourcesProfile": tc.sources_profile,
+            "sourcesCacheOnly": tc.sources_cache_only,
             "staleBand": tc.stale_warn,
             "sourceBars": {},
             # actividad reciente (layout real dentro de la tarjeta)
@@ -415,7 +417,7 @@ class ShadowActionContext:
             "navBlackforge": True,
             "navSupra": True,
         })
-        _actions.refresh_sources_freshness(self.win)
+        _actions.restore_sources_freshness(self.win)
 
     def sync_problem_input(self, value: str) -> None:
         """Efecto lateral real: el problema definido aparece en el input."""
@@ -430,28 +432,33 @@ class ShadowActionContext:
         """Lanzamiento REAL vía el bridge existente (criba.ui.app_bridge),
         mismo contrato que CribaMainWindow.show_blackforge_page. No modifica
         el motor BLACKFORGE: sólo lo invoca como proceso hijo."""
-        del history_packet  # compatibilidad con on_historial
+        if history_packet is not None:
+            from criba.ui.dialogs import show_blackforge_history
+
+            show_blackforge_history(self.win, history_packet)
+            return
         if (self._bf_process is not None
                 and self._bf_process.state() != QProcess.ProcessState.NotRunning):
-            self.win.hide()
+            from criba.ui.actions import _activity
+
+            _activity(self.win, "amber", "BLACKFORGE: ya hay un proceso en curso.")
             return
 
         from criba.ui.app_bridge import (
             BlackforgeLaunchError,
+            blackforge_arguments,
             resolve_blackforge_launch,
         )
 
         try:
             launch = resolve_blackforge_launch()
+            arguments = blackforge_arguments(launch, self.store.path, self.problem)
         except BlackforgeLaunchError as exc:
             QMessageBox.warning(self.win, "CRIBA · BLACKFORGE", str(exc))
             return
 
         process = QProcess(self.win)
         process.setProgram(launch.program)
-        arguments = list(launch.arguments)
-        if self.problem:
-            arguments.extend(("--query", self.problem[:20_000]))
         process.setArguments(arguments)
         if launch.arguments:
             process.setWorkingDirectory(
@@ -464,29 +471,64 @@ class ShadowActionContext:
             process.setProcessEnvironment(env)
         else:
             process.setWorkingDirectory(str(Path(launch.program).parent))
-        process.started.connect(self.win.hide)
-        process.finished.connect(self._on_bf_finished)
-        process.errorOccurred.connect(self._on_bf_error)
+        # QProcess.started does not mean that the child window is ready.
+        # Keep the originating workspace visible and do not lose its focus
+        # and session on a failed or slow launch.
+        process.finished.connect(
+            lambda code, status: self._on_bf_finished(code, status, process=process)
+        )
+        process.errorOccurred.connect(
+            lambda error: self._on_bf_error(error, process=process)
+        )
         self._bf_process = process
         process.start()
 
-    def _on_bf_finished(self, exit_code: int, exit_status: Any) -> None:
-        del exit_code, exit_status
+    def _on_bf_finished(
+        self, exit_code: int, exit_status: QProcess.ExitStatus, *,
+        process: QProcess | None = None,
+    ) -> None:
+        from criba.ui.actions import show_error
+
+        if process is not None and process is not self._bf_process:
+            process.deleteLater()
+            return
         process = self._bf_process
         self._bf_process = None
         if process is not None:
             process.deleteLater()
-        self.win.show()
+        # The user may have deliberately closed Shadow after opening the child.
+        if not self.win.isVisible():
+            return
         self.win.raise_()
         self.win.activateWindow()
-
-    def _on_bf_error(self, error: Any) -> None:
-        if error == QProcess.ProcessError.FailedToStart:
-            process = self._bf_process
-            detail = process.errorString() if process is not None else str(error)
-            self._bf_process = None
-            QMessageBox.warning(
-                self.win, "CRIBA · BLACKFORGE",
-                f"No se pudo iniciar BLACKFORGE:\n{detail}",
+        launcher = self.win.sidebar.buttons["navBlackforge"]
+        launcher.setFocus(Qt.FocusReason.OtherFocusReason)
+        banner = self.win.errorBanner
+        if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
+            message = (
+                f"BLACKFORGE terminó con código {exit_code}."
+                if exit_status == QProcess.ExitStatus.NormalExit
+                else "BLACKFORGE se cerró inesperadamente."
             )
-            self.win.show()
+            show_error(self.win, "BLACKFORGE", message)
+            banner._operation_key = "navBlackforge"
+        elif getattr(banner, "_operation_key", None) == "navBlackforge":
+            banner._operation_key = None
+            banner.hide()
+
+    def _on_bf_error(self, error: Any, *, process: QProcess | None = None) -> None:
+        if error != QProcess.ProcessError.FailedToStart:
+            return  # Crashes are reported via the matching finished signal.
+        if process is not None and process is not self._bf_process:
+            process.deleteLater()
+            return
+        current = self._bf_process
+        detail = current.errorString() if current is not None else str(error)
+        self._bf_process = None
+        if current is not None:
+            current.deleteLater()
+        if self.win.isVisible():
+            from criba.ui.actions import show_error
+
+            show_error(self.win, "BLACKFORGE", f"No se pudo iniciar el panel: {detail}")
+            self.win.errorBanner._operation_key = "navBlackforge"

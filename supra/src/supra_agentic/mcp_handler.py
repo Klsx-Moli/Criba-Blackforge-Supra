@@ -189,9 +189,11 @@ def handle_mcp_jsonrpc_request(payload: Mapping[str, Any]) -> dict[str, Any]:
                     indent=2,
                 )
             elif uri == "supra://state/active-projects":
-                projects = [p.model_dump() for p in state_manager.list_projects(limit=10)]
+                postures, storage_errors = state_manager.list_projects_with_errors(limit=10)
+                projects = [p.model_dump() for p in postures]
                 content = json.dumps(
-                    {"active_count": len(projects), "projects": projects}, indent=2
+                    {"active_count": len(projects), "projects": projects,
+                     "storage_errors": storage_errors}, indent=2
                 )
             else:
                 return {

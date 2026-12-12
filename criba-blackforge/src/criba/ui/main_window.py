@@ -114,11 +114,14 @@ class CribaMainWindow(QMainWindow):
     ) -> None:
         """Launch BLACKFORGE as a separate, shell-free child process.
 
-        ``history_packet`` is accepted for compatibility with the history
-        action.  The active problem is passed as one bounded argv value; no
-        shell is invoked or command line is interpolated.
+        Archived reports are read-only; active problems are passed as one
+        bounded argv value. No shell is invoked.
         """
-        del history_packet
+        if history_packet is not None:
+            from .dialogs import show_blackforge_history
+
+            show_blackforge_history(self, history_packet)
+            return
         if (
             self._blackforge_process is not None
             and self._blackforge_process.state()
@@ -129,21 +132,19 @@ class CribaMainWindow(QMainWindow):
 
         from .app_bridge import (
             BlackforgeLaunchError,
+            blackforge_arguments,
             resolve_blackforge_launch,
         )
 
         try:
             launch = resolve_blackforge_launch()
+            arguments = blackforge_arguments(launch, self.store.path, self.problem)
         except BlackforgeLaunchError as exc:
             QMessageBox.warning(self, "CRIBA · BLACKFORGE", str(exc))
             return
 
         process = QProcess(self)
         process.setProgram(launch.program)
-        arguments = list(launch.arguments)
-        if self.problem:
-            # QProcess receives an argv list directly: no shell interpolation.
-            arguments.extend(("--query", self.problem[:20_000]))
         process.setArguments(arguments)
         if launch.arguments:
             process.setWorkingDirectory(str(Path(__file__).resolve().parents[3]))

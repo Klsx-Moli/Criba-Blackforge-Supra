@@ -11,7 +11,7 @@ import pytest
 from criba.lottery import VALID_LOTTERY_MODES
 from criba.ui import actions
 from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtWidgets import QApplication, QDialog, QListWidget, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QListWidget, QMessageBox, QPushButton
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "shadow_ui"))
@@ -78,27 +78,30 @@ def test_shadow_labels_show_configured_cloud_model_without_claiming_connection(
     monkeypatch.setenv("CRIBA_MODEL_CONFIG", str(tmp_path / "no-local-model.json"))
     win = ShadowWindow(database=str(tmp_path / "labels.sqlite3"))
     try:
-        assert "fixture/selected-model:free" in win.topcards.interpreter_selector.itemText(0)
-        assert "fixture/selected-model:free" in win.header.model_btn.text()
-        assert "fixture/selected-model:free" in win.footer.model_block._title_label.text()
+        assert win.topcards.interpreter_selector.currentData() is None
+        assert win.topcards.interpreter_selector.itemText(0) == "Sin modelo seleccionado"
+        assert "Cargar modelo" in win.header.model_btn.text()
+        assert "Cargar modelo" in win.footer.model_block._title_label.text()
+        assert "fixture/selected-model:free" not in win.header.model_btn.text()
         assert "al generar" in win.header.model_btn.toolTip()
-        assert "local" not in win.header.model_btn.text().casefold()
     finally:
         win.close()
         qapp.processEvents()
 
 
-def test_shadow_model_selection_updates_all_labels(qapp, tmp_path):
+def test_shadow_model_selection_updates_all_labels(qapp, tmp_path, monkeypatch):
+    monkeypatch.delenv("CRIBA_EXTERNAL_API_KEY", raising=False)
+    monkeypatch.delenv("CRIBA_EXTERNAL_PROVIDER", raising=False)
+    monkeypatch.setenv("CRIBA_EXTERNAL_BASE_URL", "http://127.0.0.1:8645/v1")
     win = ShadowWindow(database=str(tmp_path / "selected-labels.sqlite3"))
     try:
         selector = win.topcards.interpreter_selector
-        index = next(
-            i for i in range(selector.count()) if isinstance(selector.itemData(i), (tuple, list))
-        )
-        model = selector.itemData(index)[1]
+        model = "fixture/manual-hermes-model"
+        selector.addItem(f"Hermes · {model}", ("openai_compatible", model))
+        index = selector.count() - 1
         selector.setCurrentIndex(index)
         qapp.processEvents()
-        assert model in win.header.model_btn.text()
+        assert model in win.header.model_btn.toolTip()
         assert model in win.footer.model_block._title_label.text()
         assert model in win.topcards.interpreter_status.text()
     finally:
@@ -121,8 +124,10 @@ def test_model_label_refresh_preserves_choice_and_never_contacts_provider(
     win = ShadowWindow(database=str(tmp_path / "no-network-labels.sqlite3"))
     try:
         selector = win.topcards.interpreter_selector
-        assert selector.currentData() == "openai_compatible"
-        selector.setCurrentIndex(1)
+        assert selector.currentData() is None
+        # Do not sync a live provider for a label-only test.
+        selector.addItem("Hermes · modelo de prueba", ("openai_compatible", "fixture"))
+        selector.setCurrentIndex(selector.count() - 1)
         selected = selector.currentData()
         actions._refresh_interpreter_selector(win)
         assert selector.currentData() == selected
@@ -226,7 +231,7 @@ def test_shadow_run_inventar_forwards_mode_and_seed(monkeypatch, sheet):
     assert captured["seed"] == 123
 
 
-def test_shadow_primary_generate_uses_canonical_invention_service(
+def test_shadow_invent_button_uses_canonical_invention_service(
     qapp, tmp_path, sheet, monkeypatch
 ):
     calls = []
@@ -247,7 +252,26 @@ def test_shadow_primary_generate_uses_canonical_invention_service(
             operativo=lambda: (True, "double"),
         ),
     )
+    # Since F29, Shadow deliberately starts at "Cargar modelo". The old
+    # test clicked Invent without selecting one, and the new safety gate
+    # correctly rejected it. Select a synthetic backend and authorize only
+    # the mocked request, never a real provider.
+    monkeypatch.delenv("CRIBA_EXTERNAL_API_KEY", raising=False)
+    monkeypatch.delenv("CRIBA_CRITIC_MODEL", raising=False)
+    monkeypatch.delenv("CRIBA_EXTERNAL_FALLBACK_LOCAL", raising=False)
+    monkeypatch.delenv("CRIBA_EXTERNAL_PROVIDER", raising=False)
+    monkeypatch.setenv("CRIBA_EXTERNAL_BASE_URL", "http://127.0.0.1:8645/v1")
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+    )
     win = ShadowWindow(database=str(tmp_path / "primary.sqlite3"))
+    selector = win.topcards.interpreter_selector
+    selector.addItem(
+        "Hermes · fixture sin red",
+        ("openai_compatible", "fixture-no-model"),
+    )
+    selector.setCurrentIndex(selector.count() - 1)
     loop = QEventLoop()
     timer = QTimer()
     timer.timeout.connect(lambda: loop.quit() if win.invent_sheet is not None else None)
@@ -255,7 +279,7 @@ def test_shadow_primary_generate_uses_canonical_invention_service(
     QTimer.singleShot(5000, loop.quit)
     try:
         actions._apply_new_problem(win, sheet["query"])
-        win.topcards.btn_gen.click()
+        win.topcards.btn_inv.click()
         loop.exec()
         assert calls == [(sheet["query"], win.store)]
         assert (
@@ -319,9 +343,9 @@ def test_shadow_and_blackforge_dispatch_every_lottery_mode_to_shared_service(
 ):
     """Paridad de cableado: ambas UI usan run_invention con los 5 modos.
 
-    Shadow llega por ``actions._run_inventar`` (entrada exacta de sus botones);
+    Shadow llega por ``actions._run_inventar`` (entrada del botón Inventar);
     BLACKFORGE llega por ``BlackforgeWindow._execute`` con el Worker sincronizado
-    para evitar Qt/hilos en la aserción. Ninguna ruta simula el servicio.
+    para evitar hilos. El servicio se sustituye para verificar ambos contratos de llamada.
     """
     captured: list[tuple[str, dict]] = []
 
@@ -425,7 +449,7 @@ def test_saved_proposal_survives_a_fresh_python_process(tmp_path, sheet):
     assert recovered["status"] == "PROPUESTA"
 
 
-def test_shadow_save_and_reopen_from_real_history(qapp, tmp_path, sheet):
+def test_shadow_save_and_reopen_from_real_history(qapp, qtbot, tmp_path, sheet):
     database = str(tmp_path / "history.sqlite3")
     first = ShadowWindow(database=database)
     try:
@@ -434,6 +458,7 @@ def test_shadow_save_and_reopen_from_real_history(qapp, tmp_path, sheet):
         assert first.packet is None, "a proposal is not a deterministic evaluation"
         assert first.candidates.save_idea.isEnabled()
         first.candidates.save_idea.click()
+        qtbot.waitUntil(lambda: bool(first.saved_ids))
         saved = first.store.list_sessions()
         assert len(saved) == 1
         assert first.store.get(saved[0]["id"])["packet"]["sheet"] == sheet

@@ -1140,6 +1140,10 @@ class LocalLlamaInterpreter(OpenAICompatibleInterpreter):
             max_tokens=profile.max_output_tokens if profile else MAX_TOKENS,
             temperature=profile.temperature if profile else TEMPERATURA,
             reasoning_effort="none" if profile and profile.reasoning == "fast" else "",
+            critique_max_tokens=profile.max_output_tokens if profile else MAX_TOKENS,
+            critique_temperature=profile.temperature if profile else TEMPERATURA,
+            critique_timeout_s=profile.timeout if profile else TIMEOUT_POR_DEFECTO,
+            critique_reasoning_effort="none" if profile and profile.reasoning == "fast" else "",
             enable_thinking=profile.reasoning != "fast" if profile else None,
         )
         self.provider = "local_gguf"

@@ -12,6 +12,7 @@ from .engine import activate, activate_with_llm, build_prompt
 from .model_config import ModelSettings, load_model_settings
 from .model_runtime import enhance_criba_packet, enhance_ideas_with_model
 from .storage import Storage
+from .invention_acceptance import propuestas_para_supra
 
 
 def _query(args: argparse.Namespace) -> str:
@@ -285,7 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     tecnicas_parser.add_argument(
         "--entrada", default=None,
         help="JSON con parámetros canónicos (dimensions/components/...) y/o "
-             "documentos de evidencia para técnicas que los requieren",
+             "documentos de evidencia. T057 admite principle_numbers, p. ej. [23,3], "
+             "y tradeoff manual con improve/protect (sin detección ni matriz)",
     )
     tecnicas_parser.add_argument(
         "--desde-almacen", action="store_true",
@@ -440,19 +442,44 @@ def main(argv: Sequence[str] | None = None) -> int:
                 canon_version=canon,
             )
             if args.dossier:
-                from .supra_dossier import guardar_dossier, preparar_dossier
+                from .supra_dossier import preparar_dossier
+                from .dossier_batch import guardar_lote_dossiers
+                from .invention_lineage import bind_entry_to_sheet
 
-                dossiers = []
-                for entry in sheet["entries"]:
-                    if entry.get("estado_interpretacion") != "PROPUESTA":
-                        continue
-                    dossier = preparar_dossier(
-                        entry, sheet["query"],
-                        ficha_bloqueo=sheet.get("ficha_bloqueo"))
-                    path = guardar_dossier(dossier)
-                    dossiers.append(dossier["dossier_id"])
-                    print(f"Dossier SUPRA pendiente: {dossier['dossier_id']} -> {path}")
-                sheet["dossiers"] = dossiers
+                if not isinstance(sheet.get("query"), str) or not sheet["query"].strip():
+                    print("Dossier SUPRA bloqueado: problema inválido", file=sys.stderr)
+                    return 2
+
+                # Check the entire batch before writing the first dossier.
+                # A corrupted PROPUESTA must not be silently skipped or exported.
+                try:
+                    propuestas = propuestas_para_supra(sheet["entries"])
+                except ValueError as exc:
+                    print(f"Dossier SUPRA bloqueado: {exc}", file=sys.stderr)
+                    return 2
+                # Resolve every dossier before writing any of them.
+                try:
+                    payloads = [
+                        preparar_dossier(
+                            bind_entry_to_sheet(sheet, entry),
+                            sheet["query"],
+                            ficha_bloqueo=sheet.get("ficha_bloqueo"),
+                        )
+                        for entry in propuestas
+                    ]
+                except (TypeError, ValueError, OSError) as exc:
+                    print(f"Dossier SUPRA no preparado: {exc}", file=sys.stderr)
+                    return 2
+                try:
+                    batch = guardar_lote_dossiers(payloads)
+                except (TypeError, ValueError, OSError) as exc:
+                    print(f"Dossier SUPRA no preservado: {exc}", file=sys.stderr)
+                    return 2
+                sheet["dossiers"] = [d["dossier_id"] for d in batch["dossiers"]]
+                sheet["dossier_batch_id"] = batch["batch_id"]
+                sheet["dossier_remote_state"] = batch["remote_state"]
+                for identity in sheet["dossiers"]:
+                    print(f"Dossier SUPRA pendiente: {identity} -> {batch['path']}")
             print_sheet(sheet)
             ledger = append_ledger(sheet)
             print(f"Ledger: {ledger}")
@@ -585,7 +612,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         return 2
                     payload = _json.loads(entry_path.read_text(encoding="utf-8"))
                     if isinstance(payload, dict):
-                        params = payload.get("params") or {k: v for k, v in payload.items() if k != "documents"}
+                        if "params" in payload:
+                            supplied = payload["params"]
+                            if not isinstance(supplied, dict):
+                                print("Error: params debe ser un objeto JSON", file=sys.stderr)
+                                return 2
+                            params = supplied
+                        else:
+                            params = {k: v for k, v in payload.items() if k != "documents"}
                         documents = [document_from_dict(d) for d in payload.get("documents", [])]
                     elif isinstance(payload, list):
                         documents = [document_from_dict(d) for d in payload]
@@ -656,7 +690,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"blackforge-gui", "blackforge_gui"}:
             from .blackforge_gui import run as run_blackforge_gui
 
-            gui_result = run_blackforge_gui()
+            gui_result = (run_blackforge_gui(database=args.database)
+                          if args.database is not None else run_blackforge_gui())
             return gui_result if isinstance(gui_result, int) else 0
 
         if args.command == "hybrid":
@@ -664,10 +699,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             packet = {"original_query": args.query, "mode": "criba"}
             hybrid_result = run_hybrid(
-                packet, enhance_semantics=getattr(args, "enhance_semantics", False)
+                packet,
+                storage=Storage(args.database),
+                enhance_semantics=args.enhance_semantics,
+                reasoning=args.reasoning,
             )
-            print(json.dumps(hybrid_result.model_dump(), ensure_ascii=False, indent=2))
-            return 0
+            print(json.dumps(hybrid_result.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return 3 if hybrid_result.error else 0
     except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

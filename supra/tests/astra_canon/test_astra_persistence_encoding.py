@@ -95,7 +95,19 @@ def test_persisted_project_bytes_are_canonical_utf8() -> None:
         posture = manager.create_project(NON_ASCII_OBJECTIVE, project_id="byte-contract")
         raw = (Path(tmpdir) / "byte-contract.json").read_bytes()
 
-    assert raw == posture.model_dump_json(indent=2).encode("utf-8")
+    # An empty posture retains the v1 wire schema for rollback. New authority
+    # fields are omitted only at their empty/default values; all other fields
+    # are still compared byte-for-byte, not merely parsed or normalized.
+    assert posture.candidate_revision is None
+    assert posture.verification_generation == 0
+    assert posture.verification_observation is None
+    assert posture.final_output_original is None
+    assert posture.final_output_integrity_status == "ABSENT"
+    expected = posture.model_dump_json(indent=2, exclude={
+        "candidate_revision", "verification_generation", "verification_observation",
+        "final_output_original", "final_output_integrity_status",
+    }).encode("utf-8")
+    assert raw == expected
     assert b"\r\n" not in raw
     assert json.loads(raw.decode("utf-8"))["objective"] == NON_ASCII_OBJECTIVE
 

@@ -106,6 +106,7 @@ def _supra_read_payload(dossier: dict, receipt: dict) -> dict:
         "criba_mechanism_execution_status": "NOT_EXECUTED",
         "idempotent_replay": False,
         "status_source": "PERSISTED_STATE",
+        "artifact_read_contract": "supra-artifact-read/1",
         "persisted_artifact_status": "VERIFIED_FROM_ARTIFACT",
         "project_id": "astram2-r03",
         "stage": "BLOCKED",
@@ -122,7 +123,7 @@ def _supra_read_payload(dossier: dict, receipt: dict) -> dict:
 def _build_client(tmp_path: Path, dossier: dict, receipt: dict) -> SupraClient:
     """Cliente con MockTransport; LIST devuelve el project_id, GET devuelve el read payload."""
     project_id = "astram2-r03"
-    list_payload = {"status": "ok", "count": 1, "projects": [{"project_id": project_id}]}
+    list_payload = {"status": "ok", "count": 1, "storage_errors": [], "projects": [{"project_id": project_id}]}
     get_payload = _supra_read_payload(dossier, receipt)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -132,6 +133,7 @@ def _build_client(tmp_path: Path, dossier: dict, receipt: dict) -> SupraClient:
         if path == "/api/v1/projects":
             return httpx.Response(200, json=list_payload)
         if path.startswith("/api/v1/projects/"):
+            assert request.url.params.get("artifact_only") == "true"
             return httpx.Response(200, json=get_payload)
         return httpx.Response(404, json={"detail": "not found"})
 

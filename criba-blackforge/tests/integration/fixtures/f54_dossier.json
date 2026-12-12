@@ -1,0 +1,19 @@
+{
+  "dossier_id": "fixture-dossier",
+  "candidate_id": "fixture-criba-candidate",
+  "claim_id": "fixture-criba-claim",
+  "mechanism_version": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "protocol_version": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "problema": "synthetic fixture",
+  "hipotesis": "synthetic planned hypothesis",
+  "mecanismo": "planned mechanism",
+  "prueba_discriminante": {
+    "alternativa_explicativa": "baseline",
+    "intervencion_prueba": "compare baseline and candidate",
+    "observable": "fixture observable",
+    "resultado_favorable_mecanismo": "difference",
+    "resultado_favorable_alternativa": "no difference",
+    "regla_decision": "compare",
+    "condicion_fracaso": "no separation"
+  }
+}

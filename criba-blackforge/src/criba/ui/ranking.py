@@ -1,6 +1,7 @@
 """Modelo y delegates de la tabla de ranking (WIDGET_TREE §2.5-2.7)."""
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 from PySide6.QtCore import (
@@ -76,24 +77,61 @@ class RankingModel(QAbstractTableModel):
             return None
         r = self._rows[index.row()]
         col = index.column()
-        score = float(r.get("value_score", 0.0))
-        conv = float(r.get("convergencia", 0.0))
+
+        # Extract raw values (may be None for absent measurements)
+        raw_score = r.get("value_score")
+        raw_conv = r.get("convergencia")
+
+        # Helper to safely convert to float, returning None if absent
+        def _to_float(v: Any) -> float | None:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            try:
+                number = float(v)
+            except OverflowError:
+                return None
+            return number if isfinite(number) else None
+
+        score = _to_float(raw_score)
+        conv = _to_float(raw_conv)
+
         if role == Qt.ItemDataRole.DisplayRole:
-            if col == COL_RANK: return str(r.get("rank", index.row() + 1))
-            if col == COL_IDEA: return str(r.get("titulo", ""))
-            if col == COL_SCORE: return f"{score:.2f}"
-            if col == COL_CONV: return f"{int(round(conv * 100))}%"
-            if col == COL_IMPACT: return impact_label(score)
+            if col == COL_RANK:
+                return str(r.get("rank", index.row() + 1))
+            if col == COL_IDEA:
+                return str(r.get("titulo", ""))
+            if col == COL_SCORE:
+                if score is None:
+                    # Absent score: show localized "not evaluated" text
+                    from .i18n import t as _t
+                    return _t("shadow.no_evaluado")
+                return f"{score:.2f}"
+            if col == COL_CONV:
+                if conv is None:
+                    from .i18n import t as _t
+                    return _t("shadow.no_evaluado")
+                return f"{int(round(conv * 100))}%"
+            if col == COL_IMPACT:
+                if score is None:
+                    from .i18n import t as _t
+                    return _t("shadow.no_evaluado")
+                return impact_label(score)
             if col == COL_STATE:
                 return self.ESTADO_TEXT.get(str(r.get("estado", "exploracion")), "—")
         if role == Qt.ItemDataRole.ToolTipRole and col == COL_IDEA:
             return str(r.get("titulo", ""))
         if role == BarRole:
-            if col == COL_SCORE: return min(1.0, score)
-            if col == COL_CONV: return min(1.0, conv)
+            if col == COL_SCORE:
+                return min(1.0, score) if score is not None else 0.0
+            if col == COL_CONV:
+                return min(1.0, conv) if conv is not None else 0.0
         if role == KindRole:
-            if col == COL_IMPACT: return impact_kind(score)
-            if col == COL_STATE: return str(r.get("estado", "exploracion"))
+            if col == COL_IMPACT:
+                if score is None:
+                    return "exploracion"
+                return impact_kind(score)
+            if col == COL_STATE:
+                return str(r.get("estado", "exploracion"))
         if role == Qt.ItemDataRole.UserRole:
             return r
         return None

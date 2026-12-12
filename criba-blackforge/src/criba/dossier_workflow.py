@@ -115,6 +115,17 @@ def exact(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+def _durable_lookup(lookup: Any) -> bool:
+    def field(name: str) -> Any:
+        return lookup.get(name) if isinstance(lookup, Mapping) else getattr(lookup, name, None)
+
+    return (
+        field("status_source") == "PERSISTED_STATE"
+        and field("persisted_artifact_status") == "VERIFIED_FROM_ARTIFACT"
+        and field("persisted_artifact_error_kind") is None
+    )
+
+
 @dataclass(slots=True)
 class Outcome:
     endpoint: str
@@ -212,7 +223,11 @@ class DossierWorkflow:
 
     def read(self, client: Any, target: str) -> Any:
         try:
-            lookup = client.get_project(target)
+            # Canonical clients acknowledge the explicit artifact-read contract.
+            # Legacy adapters must still supply durable provenance. Never retry
+            # an unsuccessful strict read through the ordinary cache endpoint.
+            artifact_read = getattr(client, "get_project_from_artifact", None)
+            lookup = artifact_read(target) if callable(artifact_read) else client.get_project(target)
         except Exception as exc:
             raise WorkflowError("SUPRA_READ_FAILED", "read", "Estado remoto no confirmado.",
                                 project_id=target, retryable=True) from exc
@@ -222,6 +237,10 @@ class DossierWorkflow:
         if lookup_project_id != target:
             raise WorkflowError("REMOTE_PROJECT_MISMATCH", "read", "Respuesta de otro proyecto.",
                                 project_id=target)
+        if not _durable_lookup(lookup):
+            raise WorkflowError("REMOTE_DURABILITY_UNCONFIRMED", "read",
+                                "SUPRA no confirmó un artefacto durable coherente.",
+                                project_id=target, retryable=True)
         return lookup
 
     def bind_local(self, lookup: Any) -> tuple[dict[str, Any] | None, str, str]:
@@ -249,6 +268,8 @@ class DossierWorkflow:
             return None, "RECEIPT_SCOPE_MISMATCH", "Receipt fuera del alcance de planificación."
         if any(not exact(receipt.get(remote)) for remote in IDENTITY.values()):
             return None, "RECEIPT_IDENTITY_INVALID", "Receipt con identidad no exacta."
+        if not _durable_lookup(lookup):
+            return None, "REMOTE_DURABILITY_UNCONFIRMED", "Artefacto durable no confirmado."
         try:
             local = self.bindings.load(receipt["criba_dossier_id"])
         except (OSError, ValueError):
@@ -276,10 +297,42 @@ class DossierWorkflow:
     def submit(self, dossier: dict[str, Any], project_id: str | None = None, *,
                use_model: bool = False, provider: str | None = None, model: str | None = None,
                domain: str = "criba_blackforge", allow_disruptive: bool = True,
-               objective: str | None = None) -> Outcome:
+               objective: str | None = None,
+               expected_endpoint: str | None = None,
+               batch_dispatch_id: str | None = None) -> Outcome:
         value = self.validate(dossier)
         target = project_id or "astram2-" + hashlib.sha256(value["dossier_id"].encode()).hexdigest()[:32]
         target = self.bindings.project_id(target)
+        # A batch worker is only allowed to target the canonical project ID.
+        # Standalone --project-id overrides remain supported for unbatched
+        # dossiers, but cannot repoint a claimed batch to another project.
+        canonical_target = "astram2-" + hashlib.sha256(
+            value["dossier_id"].encode("utf-8")
+        ).hexdigest()[:32]
+        if batch_dispatch_id is not None and target != canonical_target:
+            raise WorkflowError(
+                "BATCH_DISPATCH_BOUNDARY", "pre_post",
+                "El proyecto no corresponde al dossier del lote reservado.",
+                project_id=target,
+            )
+
+        def check_dispatch_boundary() -> None:
+            from .dossier_batch import comprobar_autorizacion_envio_dossier
+            try:
+                comprobar_autorizacion_envio_dossier(
+                    value, batch_dispatch_id=batch_dispatch_id,
+                    endpoint=expected_endpoint,
+                )
+            except (OSError, ValueError, TypeError, RecursionError,
+                    OverflowError, KeyError, AttributeError) as exc:
+                raise WorkflowError(
+                    "BATCH_DISPATCH_BOUNDARY", "pre_post",
+                    "El journal no autoriza este envío de dossier.",
+                    project_id=target,
+                ) from exc
+
+        # Fail before persistence, transport health, or POST for mixed callers.
+        check_dispatch_boundary()
         self.persist(value)
         client = self.http()
         health = self.health(client, target)
@@ -292,6 +345,18 @@ class DossierWorkflow:
             kwargs["provider"] = provider
         if model is not None:
             kwargs["model"] = model
+        if (expected_endpoint is not None
+                and (not isinstance(client.config.endpoint, str)
+                     or client.config.endpoint.rstrip("/") != expected_endpoint)):
+            raise WorkflowError(
+                "CLI_ENDPOINT_CHANGED", "pre_post",
+                "El origen SUPRA cambió después de la reserva; no hacer POST.",
+                project_id=target, remote_unknown=True,
+            )
+        # A CLI/direct caller may have raced a new batch PREPARED while
+        # awaiting health. Do not use the pre-health authorization as a POST
+        # permit; repeat the journal/intent check immediately before POST.
+        check_dispatch_boundary()
         try:
             post = client.run_project(**kwargs)
         except ValueError as exc:
@@ -323,9 +388,16 @@ class DossierWorkflow:
         client = self.http()
         health = self.health(client, None)
         try:
-            projects = dump(client.list_projects(limit=limit)).get("projects")
+            listing = dump(client.list_projects(limit=limit))
         except Exception as exc:
             raise WorkflowError("LIST_FAILED", "list", "Listado remoto no confirmado.", retryable=True) from exc
+        projects = listing.get("projects")
+        storage_errors = listing.get("storage_errors")
+        if not isinstance(storage_errors, list) or storage_errors:
+            # The newest artifact might be the one that could not be decoded.
+            # Do not silently select an older one or report an empty history.
+            raise WorkflowError("LIST_STORAGE_UNCONFIRMED", "list",
+                                "Listado incompleto: almacenamiento no confirmado.", retryable=True)
         if not isinstance(projects, list):
             raise WorkflowError("INVALID_PROJECT_LIST", "list", "Listado no estructurado.")
         if not projects:

@@ -42,6 +42,7 @@ else:
     # pip-installed: site-packages is not writable, keep state user-local.
     DEFAULT_DB = _DB_BASE / "criba.sqlite3"
 MAX_QUERY_CHARS = 20_000
+MAX_SUPPORTING_METHODS = 20
 SELECTOR_VERSION = "1.0.0"
 CURRENT_CATALOG_VERSION = "1.0.0"
 VALID_MODES = {"balanced", "strict", "creative", "adversarial", "minimal"}

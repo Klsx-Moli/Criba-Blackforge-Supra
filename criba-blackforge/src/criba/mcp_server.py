@@ -75,6 +75,7 @@ TOOLS: list[JsonObject] = [
                 "session_id": {"type": "string"},
                 "status": {"type": "string"},
                 "evidence": {},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
             "required": ["session_id", "status"],
         },
@@ -134,6 +135,11 @@ def call(name: str, args: Mapping[str, Any], store: Storage) -> Any:
             _string_arg(args, "status"),
             evidence,
             _string_arg(args, "note", "") if args.get("note") else "",
+            idempotency_key=(
+                _string_arg(args, "idempotency_key")
+                if args.get("idempotency_key") is not None
+                else None
+            ),
         )
     if name == "compare_runs":
         return store.compare(_string_arg(args, "session_a"), _string_arg(args, "session_b"))

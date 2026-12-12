@@ -20,25 +20,31 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "criba"
-sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(SRC.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 
 def _run(test_id: str) -> bool:
     """Return True when the named test FAILS (the mutation was detected)."""
     import subprocess
+    import tempfile
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SRC)
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "pytest",
-            f"{ROOT / 'tests' / 'unit' / 'test_blackforge_v1_negative10.py'}::{test_id}",
-            "-q", "-p", "no:cacheprovider", "--no-header", "-x",
-        ],
-        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300,
-    )
-    return result.returncode != 0
+    env["PYTHONPATH"] = str(SRC.parent)
+    # The system temp's pytest-current raises PermissionError on this machine
+    # and turns a detected mutation into an internal error, so the base temp
+    # directory is owned by this probe.
+    with tempfile.TemporaryDirectory(prefix="bf-mut-") as base:
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest",
+                f"{ROOT / 'tests' / 'unit' / 'test_blackforge_v1_negative10.py'}::{test_id}",
+                "-q", "-p", "no:cacheprovider", "--no-header", "-x",
+                f"--basetemp={base}",
+            ],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300,
+        )
+    return result.returncode == 1 and "1 failed" in result.stdout
 
 
 @pytest.fixture
@@ -205,8 +211,8 @@ def test_mut_06_concurrent_race_is_detected(patched):
     """Replacing IMMEDIATE with a deferred transaction opens the race."""
     patched(
         SRC / "blackforge_broker.py",
-        '            con.execute("BEGIN IMMEDIATE")',
-        '            con.execute("BEGIN")',
+        '            con.execute("BEGIN IMMEDIATE")\n            grant = con.execute(',
+        '            con.execute("BEGIN")\n            grant = con.execute(',
     )
     assert _run("test_neg_06_concurrent_reservations_produce_at_most_one"), (
         "la carrera concurrente ya no se cierra con BEGIN IMMEDIATE"
@@ -263,7 +269,7 @@ def test_mut_08_outcome_unknown_is_detected(patched):
         """            self._mark(
                 attempt.attempt_id,
                 ExecutionAxis.OUTCOME_UNKNOWN,
-                reason=f"executor devolvio una excepcion: {type(exc).__name__}: {exc}",
+                reason=f"resultado o persistencia no acreditados: {type(exc).__name__}",
             )""",
         """            self._mark(
                 attempt.attempt_id,

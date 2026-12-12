@@ -36,6 +36,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -51,6 +52,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QTableView,
+    QTabBar,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -325,17 +327,17 @@ def _paint_landscape(w: int, h: int) -> QPixmap:
         c.setAlphaF(alpha)
         p.setBrush(c)
         p.setPen(Qt.PenStyle.NoPen)
-        pts = [(0, h)]
+        pts: list[tuple[int, float]] = [(0, h)]
         for i in range(w + 1):
             y = h * y_off + math.sin(i * 0.015 + layer * 2.5) * h * 0.07 \
                 + math.sin(i * 0.004 + layer) * h * 0.04
             pts.append((i, y))
         pts.append((w, h))
         p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in pts]))
-    random.seed(7)
+    rng = random.Random(7)  # Rendering must not reseed other UI components.
     p.setPen(QColor(ACCENT))
     for _ in range(30):
-        x, y = random.randint(0, w), random.randint(int(h * 0.4), h - 2)
+        x, y = rng.randint(0, w), rng.randint(int(h * 0.4), h - 2)
         p.drawPoint(x, y)
     p.end()
     return pm
@@ -379,6 +381,9 @@ def _icon_pixmap(kind: str, size: int = 18, color: str = ACCENT) -> QPixmap:
             p.drawLine(QPointF(*nodes[a]), QPointF(*nodes[b]))
         for x, y in nodes:
             p.drawEllipse(QPointF(x, y), s * 0.11, s * 0.11)
+    elif kind == "search":
+        p.drawEllipse(QPointF(s * 0.41, s * 0.40), s * 0.25, s * 0.25)
+        p.drawLine(QPointF(s * 0.60, s * 0.59), QPointF(s * 0.83, s * 0.82))
     elif kind == "globe":
         p.drawEllipse(QPointF(c, c), s * 0.38, s * 0.38)
         p.drawEllipse(QRectF(c - s * 0.16, c - s * 0.38, s * 0.32, s * 0.76))
@@ -519,18 +524,14 @@ def _footer_block(kind: str, title: str, sub: str = "",
 # Sidebar — 8 accesos + logo + paisaje + tarjeta BLACKFORGE
 # ---------------------------------------------------------------------------
 
-class _ClickableCard(QFrame):
-    """Tarjeta clicable real (override C++ virtual, no lambda de instancia:
-    PySide6 no despacha eventos a atributos Python del objeto)."""
+class _ClickableCard(QPushButton):
+    """Native button semantics for the decorative BLACKFORGE card."""
 
     def __init__(self, on_click, parent=None) -> None:
         super().__init__(parent)
-        self._on_click = on_click
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 — API Qt
-        if event.button() == Qt.MouseButton.LeftButton and self._on_click:
-            self._on_click()
-        super().mousePressEvent(event)
+        self.setAccessibleName("BLACKFORGE")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clicked.connect(on_click)
 
 
 class SidebarWidget(QWidget):
@@ -615,8 +616,11 @@ class SidebarWidget(QWidget):
         # Tarjeta BLACKFORGE
         # Target 25: tarjeta BLACKFORGE clicable → bridge real (on_blackforge)
         bf = _ClickableCard(lambda: actions.on_blackforge(self.win))
-        bf.setStyleSheet("background: rgba(13, 21, 32, 236);"
-                         f" border: 1px solid {BORDER}; border-radius: 8px; margin: 10px;")
+        bf.setStyleSheet(
+            "QPushButton { background: rgba(13, 21, 32, 236);"
+            f" border: 1px solid {BORDER}; border-radius: 8px; margin: 10px; }}"
+            f" QPushButton:focus {{ border: 2px solid {ACCENT}; }}"
+        )
         bf_lay = QHBoxLayout(bf)
         bf_lay.setContentsMargins(10, 8, 10, 8)
         bf_lay.setSpacing(4)
@@ -638,6 +642,8 @@ class SidebarWidget(QWidget):
         bf_arrow.setFixedWidth(12)
         bf_arrow.setStyleSheet(f"color: {ACCENT}; background: transparent;")
         bf_lay.addWidget(bf_arrow)
+        for label in bf.findChildren(QLabel):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         bf.setCursor(Qt.CursorShape.PointingHandCursor)
         self.bf_card = bf
         bottom_lay.addWidget(bf, 0, 0, Qt.AlignmentFlag.AlignBottom
@@ -651,15 +657,20 @@ class SidebarWidget(QWidget):
 
 def _selected_interpreter_label(win: Any) -> str:
     """Configuration is not availability; never contact a model for a label."""
-    from criba.interprete.openai_compatible import OpenAICompatibleInterpreter
-    from criba.model_config import active_model_label
+    from criba.model_config import active_model_label, load_model_settings
 
     selector = getattr(getattr(win, "topcards", None), "interpreter_selector", None)
-    data = selector.currentData() if selector is not None else "openai_compatible"
+    data = selector.currentData() if selector is not None else None
+    if data is None or (isinstance(data, str) and data.startswith("source:")):
+        return "Cargar modelo"
     backend, model = data if isinstance(data, (tuple, list)) else (data, None)
     if backend == "local_llama":
-        return active_model_label()
-    return OpenAICompatibleInterpreter(model=model or None).model
+        settings = load_model_settings()
+        return active_model_label(settings) if settings.enabled else "Cargar modelo"
+    if backend == "openai_compatible" and model:
+        return str(model)
+    # Do not silently fall back to the obsolete default remote model.
+    return "Cargar modelo"
 
 
 class HeaderWidget(QWidget):
@@ -728,8 +739,14 @@ class HeaderWidget(QWidget):
     def _apply_problem_draft(self) -> None:
         """§16: Enter aplica el borrador por la vía canónica de CRIBA."""
         text = self.problem_input.text().strip()
-        if text:
-            actions.on_nueva_idea_no_dialog(self.win, text)
+        active = str(getattr(self.win, "problem", "") or "")
+        if text and text == active:
+            actions.clear_problem_validation(self.win)
+            return  # Enter on an unchanged header must not erase the working session.
+        actions.on_nueva_idea_no_dialog(self.win, text)
+        if not text and active:
+            self.problem_input.setText(active)
+            self.problem_input.setFocus()
 
     def _sync_draft_state(self) -> None:
         """§16: mientras el borrador no se aplique, se dice claramente."""
@@ -750,17 +767,27 @@ class HeaderWidget(QWidget):
             label = _selected_interpreter_label(self.win)
         except Exception:
             pass
-        self.model_btn.setText(f"  {_t('shadow.modelo')} · {label}")
-        self.model_btn.setToolTip(f"Modelo seleccionado: {label}; disponibilidad al generar")
+        display = f"  {_t('shadow.modelo')} · {label}"
+        self.model_btn.setText(
+            "  Cargar modelo" if label == "Cargar modelo" else
+            self.model_btn.fontMetrics().elidedText(display, Qt.TextElideMode.ElideRight, 205)
+        )
+        self.model_btn.setToolTip(
+            f"Cargar un archivo GGUF · Selección actual: {label} · "
+            "La disponibilidad se comprueba al generar."
+        )
 
     def _open_modelos(self) -> None:
-        """Clic en la cabecera → gestor de modelos compartido y refresco real."""
-        actions.on_modelos(self.win)
-        refresh = getattr(self.win, "refresh_model_state", None)
-        if callable(refresh):
-            refresh()
-        else:
-            self.refresh_model_label()
+        """Load a GGUF file; online/local catalogs remain in Generación."""
+        from criba.ui.gguf_loader import open_gguf_loader
+
+        if not open_gguf_loader(self.win):
+            return
+        selector = self.win.interpreter_selector
+        index = selector.findData("local_llama")
+        if index >= 0:
+            selector.setCurrentIndex(index)
+        actions._refresh_interpreter_selector(self.win)
 
     # ------------------------------------------------- campana (real)
     def refresh_notifications(self) -> None:
@@ -800,6 +827,26 @@ class HeaderWidget(QWidget):
 # Top cards — 4 tarjetas
 # ---------------------------------------------------------------------------
 
+class InterpreterCombo(QComboBox):
+    """Keep the compact header while giving long catalog IDs room in the popup."""
+
+    def showPopup(self) -> None:
+        view = self.view()
+        view.setTextElideMode(Qt.TextElideMode.ElideNone)
+        view.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        metrics = view.fontMetrics()
+        measured = max(
+            (metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())),
+            default=0,
+        ) + 56
+        screen = self.screen()
+        maximum = screen.availableGeometry().width() - 48 if screen else 720
+        view.setMinimumWidth(max(self.width(), min(measured, maximum, 780)))
+        super().showPopup()
+
+
+
 class TopCardsWidget(QWidget):
     def __init__(self, win: ShadowWindow) -> None:
         super().__init__()
@@ -838,30 +885,69 @@ class TopCardsWidget(QWidget):
         motor_lbl = QLabel("⚙ Motor determinista")
         bind_text(motor_lbl, "shadow.motor")
         l2.addWidget(motor_lbl)
+        hermes_hint = bind_text(QLabel(), "model.hint")
+        hermes_hint.setWordWrap(True)
+        hermes_hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        hermes_hint.setProperty("caption", True)
+        l2.addWidget(hermes_hint)
         selector_row = QHBoxLayout()
-        selector_label = QLabel("Intérprete:")
-        selector_label.setProperty("caption", True)
-        selector_row.addWidget(selector_label)
-        self.interpreter_selector = QComboBox()
-        self.interpreter_selector.addItem(
-            "Nous/Hermes OAuth · Space Bunny", "openai_compatible"
-        )
-        # Modelos gratuitos del proxy Hermes (suscripción Nous). Se listan por
-        # ejecución real contra el proxy; el operador elige uno concreto. El
-        # userData lleva (backend, model) para que el run use ese modelo.
-        from criba.interprete.seleccion import FREE_MODELS
-
-        for model_id, label in FREE_MODELS:
-            self.interpreter_selector.addItem(
-                f"{label} · free", ("openai_compatible", model_id)
-            )
-        self.interpreter_selector.addItem(
-            "Cargar modelo", "local_llama"
+        self.interpreter_selector = InterpreterCombo()
+        self.interpreter_selector.setAccessibleName(_t("model.interpreter"))
+        # F29: no auto-select a stale, paid or otherwise unavailable model.
+        # Provider lists are retrieved by explicit operator action, GET-only.
+        self.interpreter_selector.addItem(_t("model.interpreter.none"), None)
+        source_labels = {
+            "source:hermes-free": "model.hermes.free",
+            "source:hermes": "model.hermes.all",
+            "source:opencode": "model.opencatalog",
+            "source:opencode-free": "model.opencode.free",
+            "source:openrouter": "model.openrouter.free",
+            "source:ollama": "model.ollamacatalog",
+        }
+        for source, key in source_labels.items():
+            self.interpreter_selector.addItem(_t(key), source)
+        self.interpreter_selector.addItem("GGUF local · configurar perfil", "local_llama")
+        self.interpreter_selector.setToolTip(
+            "Para Hermes: ejecuta hermes proxy start en Terminal o PowerShell "
+            "y deja esa ventana abierta. Shadow solo consulta el catálogo al elegir el origen."
         )
         self.interpreter_selector.currentIndexChanged.connect(
             lambda idx: actions._on_interpreter_changed(win, idx)
         )
         selector_row.addWidget(self.interpreter_selector, stretch=1)
+        self.catalog_search = QPushButton()
+        self.catalog_search.setIcon(QIcon(_icon_pixmap("search", 16)))
+        self.catalog_search.setFixedSize(32, 32)
+        self.gguf_button = QPushButton("GGUF…")
+        self.gguf_button.setObjectName("generationLoadGguf")
+        self.gguf_button.clicked.connect(win.header._open_modelos)
+        def refresh_source_strings() -> None:
+            self.interpreter_selector.setItemText(0, _t("model.interpreter.none"))
+            self.gguf_button.setAccessibleName(_t("model.gguf.open"))
+            self.gguf_button.setToolTip(_t("model.gguf.open.hint"))
+            self.catalog_search.setAccessibleName(_t("model.search"))
+            self.catalog_search.setToolTip(_t("model.search.hint"))
+            self.interpreter_selector.setAccessibleName(_t("model.interpreter"))
+            for source, key in source_labels.items():
+                index = self.interpreter_selector.findData(source)
+                if index >= 0:
+                    self.interpreter_selector.setItemText(index, _t(key))
+            for origin, hint in (
+                ("hermes-free", "model.free.help"),
+                ("opencode-free", "model.opencode.hint"),
+                ("openrouter", "model.openrouter.hint"),
+            ):
+                self.interpreter_selector.setItemData(
+                    self.interpreter_selector.findData(f"source:{origin}"),
+                    _t(hint), Qt.ItemDataRole.ToolTipRole,
+                )
+
+        bind_callback(refresh_source_strings)
+        refresh_source_strings()
+        self.catalog_search.setEnabled(False)
+        self.catalog_search.clicked.connect(lambda: actions.on_search_interpreter_catalog(win))
+        selector_row.addWidget(self.catalog_search)
+        selector_row.addWidget(self.gguf_button)
         l2.addLayout(selector_row)
 
         controls_row = QHBoxLayout()
@@ -879,7 +965,7 @@ class TopCardsWidget(QWidget):
         ):
             self.mode_selector.addItem(label, key)
         self.mode_selector.setCurrentIndex(self.mode_selector.findData("stratified"))
-        self.mode_selector.setToolTip("Modo del sorteo de métodos para esta ejecución.")
+        self.mode_selector.setToolTip("Modo del sorteo de métodos para Inventar.")
         controls_row.addWidget(self.mode_selector, stretch=1)
         seed_label = QLabel("Semilla:")
         seed_label.setProperty("caption", True)
@@ -945,7 +1031,7 @@ class TopCardsWidget(QWidget):
             QPushButton:disabled {{ background: #0A1A18; border-color: #1E3A30; color: #3A6A58; }}
         """)
         self.btn_gen = btn_gen
-        btn_gen.clicked.connect(lambda: actions.on_inventar(win))
+        btn_gen.clicked.connect(lambda: actions.on_generar(win))
         _glow(btn_gen, SUCCESS, 26)
         btn_row.addWidget(btn_gen, stretch=1)
         btn_inv = QPushButton("⚗ Inventar")
@@ -953,6 +1039,14 @@ class TopCardsWidget(QWidget):
         self.btn_inv = btn_inv
         btn_inv.clicked.connect(lambda: actions.on_inventar(win))
         btn_row.addWidget(btn_inv, stretch=1)
+        # btnHibrido: pipeline completo ensemble -> cadena -> adversarial.
+        # Estaba declarado en SHADOW_BINDINGS y en el contrato de 26 targets,
+        # pero Shadow no lo construia: el trabajo estaba muerto.
+        btn_hib = QPushButton("⇶ Híbrido")
+        bind_text(btn_hib, "shadow.hibrido")
+        self.btn_hibrido = btn_hib
+        btn_hib.clicked.connect(lambda: actions.on_hibrido(win))
+        btn_row.addWidget(btn_hib, stretch=1)
         l2.addLayout(btn_row)
         lay.addWidget(f2, stretch=1)
 
@@ -998,9 +1092,15 @@ class TopCardsWidget(QWidget):
         self.sources_profile.addItem(_t("sources.profile.general"), "general")
         self.sources_profile.addItem(_t("sources.profile.blackforge"), "blackforge")
         l4.addWidget(self.sources_profile)
+        self.sources_cache_only = QCheckBox()
+        self.sources_cache_only.setObjectName("sourcesCacheOnly")
+        bind_text(self.sources_cache_only, "sources.cache_only")
+        l4.addWidget(self.sources_cache_only)
         btn_act = QPushButton("↻ Actualizar fuentes")
         bind_text(btn_act, "shadow.actualizar")
         self.btn_act = btn_act
+        bind_callback(lambda: self.sources_cache_only.setToolTip(_t("sources.cache_only.help")))
+        bind_callback(lambda: btn_act.setToolTip(_t("sources.refresh_privacy")))
         btn_act.clicked.connect(lambda: actions.on_actualizar(win))
         l4.addWidget(btn_act)
         self.sources_progress = SourceProgress()
@@ -1070,6 +1170,8 @@ class CandidatesWidget(QWidget):
         # La pestaña "Interpretación" es la primera y la visible por defecto.
         self.output_tabs = QTabWidget()
         self.output_tabs.setDocumentMode(True)
+        self.output_tabs.setUsesScrollButtons(True)
+        self.output_tabs.setElideMode(Qt.TextElideMode.ElideRight)
         self.interpretation_output = QPlainTextEdit()
         self.interpretation_output.setReadOnly(True)
         self.interpretation_output.setProperty("interpretation_active", True)
@@ -1085,14 +1187,25 @@ class CandidatesWidget(QWidget):
         self.supra_output = QPlainTextEdit()
         self.supra_output.setReadOnly(True)
         self.supra_output.setPlaceholderText("Sin estado SUPRA recuperado todavía")
-        for label, widget in (
-            ("Interpretación", self.interpretation_output),
-            ("Salida bruta", self.raw_output),
-            ("Dossier", self.dossier_output),
-            ("SUPRA / GET", self.supra_output),
-        ):
+        output_pages = (
+            ("shadow.output.interpretacion", self.interpretation_output),
+            ("shadow.output.bruto", self.raw_output),
+            ("shadow.output.dossier", self.dossier_output),
+            ("shadow.output.supra", self.supra_output),
+        )
+        for key, widget in output_pages:
             widget.setMinimumHeight(300)
-            self.output_tabs.addTab(widget, label)
+            self.output_tabs.addTab(widget, _t(key))
+
+        def retitle_outputs() -> None:
+            for index, (key, widget) in enumerate(output_pages):
+                title = _t(key)
+                self.output_tabs.setTabText(index, title)
+                self.output_tabs.setTabToolTip(index, title)
+                widget.setAccessibleName(title)
+
+        bind_callback(retitle_outputs)
+        retitle_outputs()
 
         # Controles de lectura: las flechas son cuadrados translúcidos y el
         # guardado permanece a la vista antes de la zona de texto desplazable.
@@ -1133,10 +1246,9 @@ class CandidatesWidget(QWidget):
         save_idea.setEnabled(False)
         bind_glyph(save_idea, "💾 ", "shadow.guardar_idea")
         self.save_idea = save_idea
-        save_idea.clicked.connect(lambda: actions.on_guardar(win))
+        save_idea.clicked.connect(lambda: actions.on_guardar(win, shadow_async=True))
         d_btn.addWidget(save_idea)
         interp_lay.addLayout(d_btn)
-        interp_lay.addWidget(self.output_tabs)
 
         # Botón "Más/Expandir" para detalles secundarios
         self.details_expanded = False
@@ -1146,8 +1258,10 @@ class CandidatesWidget(QWidget):
         self.mas_expandir_btn.setProperty("ghost", True)
         self.mas_expandir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mas_expandir_btn.clicked.connect(self._toggle_details)
-        bind_text(self.mas_expandir_btn, "shadow.mas_expandir")
+        bind_callback(self._refresh_details_toggle)
+        self._refresh_details_toggle()
         interp_lay.addWidget(self.mas_expandir_btn)
+        interp_lay.addWidget(self.output_tabs)
 
         lay.addWidget(interp_frame, stretch=3)
 
@@ -1198,10 +1312,16 @@ class CandidatesWidget(QWidget):
 
         # Tabla REAL: RankingModel canónico + proxy shadow (cabeceras de la
         # composición) + QTableView. Selección → mapToSource → candidate ID.
-        self.model = RankingModel()
+        # Propiedad Qt: modelo y proxy son hijos de este widget. Un QObject sin
+        # padre es propiedad de Python y PySide ejecuta su destructor C++ en el
+        # hilo donde corra el GC cíclico; con workers en QThreadPool ese hilo
+        # puede no ser el de la GUI (prohibido por Qt: aborto nativo). Como
+        # hijos, mueren con el widget en el hilo GUI y el GC solo libera el
+        # envoltorio Python.
+        self.model = RankingModel(self)
         # §13: la tabla arranca vacía; sólo datos reales tras generar/evaluar.
         self.model.set_rows([])
-        self.proxy = ShadowRankingProxy()
+        self.proxy = ShadowRankingProxy(self)
         self.proxy.setSourceModel(self.model)
         table = QTableView()
         table.setModel(self.proxy)
@@ -1213,25 +1333,28 @@ class CandidatesWidget(QWidget):
         table.horizontalHeader().setHighlightSections(False)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.view = table
-        d_lay.addWidget(table)
-
-        tabs = QTabWidget()
+        tabs = QTabBar()
         tabs.setDocumentMode(True)
+        tabs.setExpanding(False)
+        tabs.setUsesScrollButtons(True)
+        tabs.setElideMode(Qt.TextElideMode.ElideRight)
         for key in ("shadow.tab.ranking", "shadow.tab.top", "shadow.tab.eval",
                     "shadow.tab.exploracion"):
-            tabs.addTab(QWidget(), _t(key))
-        # Las pestañas no exponen setText por clave: se re-etiquetan al cambiar
-        # de idioma (QTabWidget.setTabText).
+            index = tabs.addTab(_t(key))
+            tabs.setTabToolTip(index, _t(key))
+        # Las pestañas no exponen setText por clave; se traducen en caliente.
         def _retitle_tabs() -> None:
             for i, key in enumerate(("shadow.tab.ranking", "shadow.tab.top",
                                      "shadow.tab.eval", "shadow.tab.exploracion")):
                 if i < tabs.count():
                     tabs.setTabText(i, _t(key))
+                    tabs.setTabToolTip(i, _t(key))
 
-        _I18N_CALLBACKS.append(_retitle_tabs)
+        bind_callback(_retitle_tabs)
         tabs.currentChanged.connect(lambda i: actions.on_tab_changed(win, i))
         self.tabs = tabs
         d_lay.addWidget(tabs)
+        d_lay.addWidget(table)
 
         footer_actions = QHBoxLayout()
         footer_actions.addStretch()
@@ -1260,7 +1383,7 @@ class CandidatesWidget(QWidget):
             self.detail_title.setText(_t("shadow.detail.vacio"))
             self.detail_desc.setText(_t("shadow.detail.vacio.desc"))
 
-    def set_interpreter_entries(self, entries: list[dict[str, Any]]) -> None:
+    def set_interpreter_entries(self, entries: list[dict[str, Any]], *, initial_index: int = 0) -> None:
         """Carga las propuestas del run y enfoca la primera interpretación.
 
         La vista no concatena propuestas: cada avance conserva el bruto y la
@@ -1272,7 +1395,7 @@ class CandidatesWidget(QWidget):
         if not self.interpretation_entries:
             self.clear_interpreter_entries()
             return
-        self.show_interpreter_entry(0, focus_interpretation=True)
+        self.show_interpreter_entry(initial_index, focus_interpretation=True)
 
     def clear_interpreter_entries(self) -> None:
         """Borra la identidad de la interpretación al cambiar de run."""
@@ -1295,6 +1418,8 @@ class CandidatesWidget(QWidget):
             from criba.ui.proposal_view import format_proposal
 
             return format_proposal(entry, index, len(self.interpretation_entries))
+        from criba.ui.proposal_view import format_proposal_evidence, format_triz_catalog
+
         title = str(entry.get("title") or f"candidato {index}").strip()
         state = str(entry.get("estado_interpretacion") or "PENDIENTE_INTERPRETACION")
         error = str(entry.get("interpretacion_error") or "").strip()
@@ -1303,8 +1428,11 @@ class CandidatesWidget(QWidget):
             title,
             f"ESTADO\n{state}",
         ]
+        if triz := format_triz_catalog(entry):
+            sections.append(triz)
         if state == "PROPUESTA":
             sections.extend((
+                format_proposal_evidence(entry),
                 f"HIPÓTESIS\n{self._display_list(entry.get('hipotesis'))}",
                 f"MECANISMO PROPUESTO\n{self._display_list(entry.get('mecanismo'))}",
                 (
@@ -1414,26 +1542,33 @@ class CandidatesWidget(QWidget):
         self.detail_caption.setVisible(False)
         self.detail_chip.setVisible(True)
 
-    def _toggle_details(self) -> None:
-        """Alterna la visibilidad de los detalles secundarios (Más/Expandir)."""
-        self.details_expanded = not self.details_expanded
-        if self.details_expanded:
-            self.mas_expandir_btn.setText("Menos ▲")
-            # Mostrar todas las pestañas
-            self.output_tabs.setTabVisible(1, True)  # Salida bruta
-            self.output_tabs.setTabVisible(2, True)  # Dossier
-            self.output_tabs.setTabVisible(3, True)  # SUPRA / GET
-        else:
-            self.mas_expandir_btn.setText("Más ▼")
-            # Ocultar pestañas secundarias, mantener solo Interpretación
-            self.output_tabs.setTabVisible(1, False)
-            self.output_tabs.setTabVisible(2, False)
-            self.output_tabs.setTabVisible(3, False)
-            # Volver a la pestaña de interpretación
-            self.output_tabs.setCurrentIndex(0)
+    def _refresh_details_toggle(self) -> None:
+        key = "shadow.menos_expandir" if self.details_expanded else "shadow.mas_expandir"
+        self.mas_expandir_btn.setText(_t(key))
 
+    def show_output_tab(self, page: QWidget) -> None:
+        """Expose a returned artifact before making it the selected page."""
+        index = self.output_tabs.indexOf(page)
+        if index < 0:
+            return
+        if index > 0 and not self.details_expanded:
+            self._set_details_expanded(True)
+        self.output_tabs.setCurrentIndex(index)
+
+    def _set_details_expanded(self, expanded: bool) -> None:
+        self.details_expanded = expanded
+        self._refresh_details_toggle()
+        # Choose the visible fallback first; Qt otherwise may transiently jump
+        # through hidden pages as each individual tab is removed.
+        if not expanded:
+            self.output_tabs.setCurrentWidget(self.interpretation_output)
+        for index in range(1, self.output_tabs.count()):
+            self.output_tabs.setTabVisible(index, expanded)
         if self.interpretation_entries:
             self.show_interpreter_entry(self.interpretation_index)
+
+    def _toggle_details(self) -> None:
+        self._set_details_expanded(not self.details_expanded)
 
 
 # ---------------------------------------------------------------------------
@@ -1545,6 +1680,10 @@ class RightPanelWidget(QWidget):
             f"font-size: 11px; color: {ACCENT}; background: transparent;"
         )
         l1.addWidget(self.supra_result_status)
+        self.supra_health_status = QLabel()
+        self.supra_health_status.setWordWrap(True)
+        bind_text(self.supra_health_status, "shadow.supra_health_unknown")
+        l1.addWidget(self.supra_health_status)
         lay.addWidget(f1)
 
         # Actividad reciente
@@ -1698,19 +1837,18 @@ class ShadowWindow(QMainWindow):
         self.setWindowTitle(_t("shadow.title"))
         bind_callback(lambda: self.setWindowTitle(_t("shadow.title")))
         screen = QGuiApplication.primaryScreen()
-        available_width = screen.availableGeometry().width() if screen else 1680
-        # A Windows CI desktop may actually have only 1024px. Avoid a forced
-        # 1360px minimum that silently clips the only results panel.
-        self._compact_layout = (
-            os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-            and available_width < 1360
-        )
+        available = screen.availableGeometry() if screen else None
+        # Preserve a deterministic canvas for offscreen tests. A desktop window
+        # must fit the actual work area, including a taskbar or title decoration.
+        desktop = available is not None and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        width = available.width() if desktop else 1680
+        height = available.height() if desktop else 1050
+        self._compact_layout = desktop and (width < 1440 or height < 850)
         if self._compact_layout:
-            self.setMinimumSize(980, 650)
-            self.resize(1024, 700)
+            self.setMinimumSize(min(980, width), min(650, height))
         else:
-            self.setMinimumSize(1360, 768)
-            self.resize(1680, 1050)
+            self.setMinimumSize(min(1360, width), min(768, height))
+        self.resize(min(1680, width), min(1050, height))
         self.setStyleSheet(build_shadow_qss())
 
         # Campana de notificaciones: estado REAL de la sesión (la actividad de
@@ -1759,7 +1897,22 @@ class ShadowWindow(QMainWindow):
         self.header = HeaderWidget(self)
         right_lay.addWidget(self.header)
         self.topcards = TopCardsWidget(self)
-        right_lay.addWidget(self.topcards)
+        if self._compact_layout:
+            # At 125% with a taskbar the three control cards can consume almost
+            # all the desktop. Keep the results visible, with keyboard/scroll
+            # access to the rest of the controls instead of clipping them.
+            topcards_scroll = QScrollArea()
+            topcards_scroll.setObjectName("shadowTopControlsScroll")
+            topcards_scroll.setAccessibleName(_t("shadow.top_controls"))
+            bind_callback(lambda: topcards_scroll.setAccessibleName(_t("shadow.top_controls")))
+            topcards_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            topcards_scroll.setWidgetResizable(True)
+            topcards_scroll.setFixedHeight(min(300, max(170, height - 343)))
+            topcards_scroll.setWidget(self.topcards)
+            self.topcards_scroll = topcards_scroll
+            right_lay.addWidget(topcards_scroll)
+        else:
+            right_lay.addWidget(self.topcards)
 
         content_splitter = QSplitter(Qt.Orientation.Horizontal)
         center_scroll = QScrollArea()
@@ -1825,6 +1978,11 @@ class ShadowWindow(QMainWindow):
         """Refresca cabecera y pie con el perfil real (una sola fuente)."""
         self.header.refresh_model_label()
         self.footer.refresh_model_state()
+        from criba.ui.actions import _interpreter_catalog_rows
+
+        self.topcards.catalog_search.setEnabled(
+            self.interpreter_selector.isEnabled() and bool(_interpreter_catalog_rows(self))
+        )
 
     # ------------------------------------------------------------------
     # Runtime truth (§12/§15/§16/§39): una sola fuente de estado
@@ -1891,8 +2049,20 @@ class ShadowWindow(QMainWindow):
             raise AttributeError(name)
         return getattr(ctx, name)
 
+    def closeEvent(self, event: Any) -> None:
+        if self.__dict__.get("_cbs_archive_ticket") is not None:
+            event.ignore()
+            return
+        super().closeEvent(event)
+        if event.isAccepted() and self.__dict__.get("_ctx") is not None:
+            actions.invalidate_model_catalog(self)
+            actions.invalidate_criba_view_work(self)
+            self._supra_health_token = None
+
     def _nav(self, key: str) -> None:
         callback_map = {
+            "navNuevaIdea": actions.on_nueva_idea,
+            "navGenerar": actions.on_generar,
             "navRed": actions.on_red,
             "navHistorial": actions.on_historial,
             "navRetro": actions.on_retro,

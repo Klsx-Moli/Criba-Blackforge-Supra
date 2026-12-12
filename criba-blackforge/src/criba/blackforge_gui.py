@@ -8,6 +8,7 @@ entrada de PyInstaller ``scripts/blackforge_entry_gui.py``.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from typing import Any
@@ -37,5 +38,17 @@ def run(database: Any = None, query: str = "") -> int:
     return app.exec()
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="BLACKFORGE desktop")
+    parser.add_argument("--query", default="", help="Contexto recibido de CRIBA")
+    parser.add_argument("--database", default=None, help="Base compartida con CRIBA")
+    args = parser.parse_args(argv)
+    if len(args.query) > 20_000:
+        parser.error("--query supera 20000 caracteres")
+    if args.database is not None:
+        return run(database=args.database, query=args.query)
+    return run(query=args.query)
+
+
 if __name__ == "__main__":
-    raise SystemExit(run())
+    raise SystemExit(main())

@@ -6,7 +6,14 @@ import json
 
 import pytest
 
-from criba.intelligence.contracts import SourceQueryResult
+import criba.inventar as inventar_module
+from criba.intelligence.contracts import (
+    EvidenceDocument,
+    InventionCandidate,
+    PriorArtAssessment,
+    ProvenanceRecord,
+    SourceQueryResult,
+)
 from criba.intelligence.sources.protocol import IntelligenceSource, SourceContext
 from criba.intelligence.sources.transport import OfflineBlocked, Transport, TransportBudget
 from criba.inventar import append_ledger, invent
@@ -717,3 +724,230 @@ def test_un_solo_interprete_por_ejecucion(monkeypatch) -> None:
     )
     assert len(sheet["entries"]) == 3
     assert calls == {"constructed": 1, "proposed": 3}
+
+
+class _F41CompleteSource(_OfflineSource):
+    """A source with a document and provenance, but NO semantic comparator."""
+
+    def __init__(self, source_id: str, kind: str) -> None:
+        super().__init__(source_id, kind)
+        self.calls = 0
+
+    def search(self, query: str, limit: int = 5) -> SourceQueryResult:
+        self.calls += 1
+        return SourceQueryResult(
+            source_id=self.SOURCE_ID, query_text=query, ok=True,
+            documents=[
+                EvidenceDocument(
+                    doc_id=f"record-{self.SOURCE_ID}",
+                    source_id=self.SOURCE_ID,
+                    title="Previously published mechanism",
+                    abstract="Shows a mechanism possibly identical to the candidate",
+                    provenance=ProvenanceRecord(
+                        source_id=self.SOURCE_ID,
+                        url=f"https://{self.SOURCE_ID}.invalid/paper",
+                        method="api",
+                    ),
+                )
+            ],
+        )
+
+
+def _f41_candidate() -> InventionCandidate:
+    return InventionCandidate(
+        candidate_id="c_f41", title="Mechanism from evidence",
+        description="Candidate explicitly overlaps retrieved documents",
+        mechanism="a mechanism requiring actual prior-art comparison",
+    )
+
+
+def test_f41_inventar_does_not_claim_no_prior_art_without_a_matcher() -> None:
+    """Retrieval with real-looking citations is not a semantic comparison."""
+    science = _F41CompleteSource("science", "science")
+    patents = _F41CompleteSource("patents", "patent")
+    result = inventar_module._assess_candidate(
+        _f41_candidate(), [science, patents],
+    )
+    assert science.calls == 1
+    assert patents.calls == 1
+    assert result["verdict"] == "UNRESOLVED"
+    assert result["rounds"] == 0
+    assert result["mutations"] == 0
+    assert "prior-art-match-not-executed" in result["detail"]
+    # Keep the internal earlier status visible rather than rewriting history.
+    assert result["assessments"] == ["SURVIVED_SEARCH"]
+    assert result["queries"]
+    assert inventar_module._estado_antecedentes(result) == "busqueda_incompleta"
+
+
+@pytest.mark.parametrize("positive_verdict", ["SURVIVED_SEARCH", "PARTIAL_PRIOR_ART"])
+def test_f41_legacy_positive_verdict_with_later_error_is_not_displayed_as_success(
+    positive_verdict: str,
+) -> None:
+    historical = {
+        "verdict": positive_verdict,
+        "detail": "mutation-loop-fail-closed: DOCUMENT_ID_CONTENT_COLLISION",
+        "queries": ["mechanism"],
+    }
+    assert inventar_module._estado_antecedentes(historical) == "busqueda_incompleta"
+
+
+def test_f41_later_mutation_failure_never_restores_earlier_favorable_assessment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later failed loop must override even a PARTIAL_PRIOR_ART initial state."""
+    science = _F41CompleteSource("science", "science")
+    patents = _F41CompleteSource("patents", "patent")
+
+    def synthetic_partial(self, candidate, results, skeptic, *, matches):
+        return PriorArtAssessment(
+            candidate_id=candidate.candidate_id,
+            verdict="PARTIAL_PRIOR_ART",
+            queries_executed=("mechanism",),
+        )
+
+    monkeypatch.setattr(
+        inventar_module.PriorArtVerdictEngine, "assess", synthetic_partial,
+    )
+
+    def denied_mutation(**_kwargs):
+        raise ValueError("DOCUMENT_ID_CONTENT_COLLISION")
+
+    monkeypatch.setattr(
+        inventar_module, "run_prior_art_mutation_loop", denied_mutation,
+    )
+    result = inventar_module._assess_candidate(
+        _f41_candidate(), [science, patents],
+    )
+    assert result["verdict"] == "UNRESOLVED"
+    assert result["assessments"] == ["PARTIAL_PRIOR_ART"]
+    assert "DOCUMENT_ID_CONTENT_COLLISION" in result["detail"]
+    assert inventar_module._estado_antecedentes(result) == "busqueda_incompleta"
+
+
+def test_f41_inventar_rejects_future_positive_mutation_without_matcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Future mutation-loop 'success' may not revive an unexecuted matcher."""
+    from criba.intelligence.prior_art.mutation_loop import MutationResult
+
+    science = _F41CompleteSource("science", "science")
+    patents = _F41CompleteSource("patents", "patent")
+
+    def synthetic_partial(self, candidate, results, skeptic, *, matches):
+        return PriorArtAssessment(
+            candidate_id=candidate.candidate_id,
+            verdict="PARTIAL_PRIOR_ART", queries_executed=("mechanism",),
+        )
+
+    monkeypatch.setattr(
+        inventar_module.PriorArtVerdictEngine, "assess", synthetic_partial,
+    )
+    monkeypatch.setattr(
+        inventar_module, "run_prior_art_mutation_loop",
+        lambda **_kwargs: MutationResult(
+            verdict="SURVIVED_SEARCH", rounds_completed=1,
+            mutations_completed=0, queries_executed=("mechanism",),
+            assessments_by_round=("PARTIAL_PRIOR_ART", "SURVIVED_SEARCH"),
+        ),
+    )
+    result = inventar_module._assess_candidate(
+        _f41_candidate(), [science, patents],
+    )
+    assert result["verdict"] == "UNRESOLVED"
+    assert result["assessments"][-1] == "SURVIVED_SEARCH"
+    assert result["detail"].startswith("prior-art-match-not-executed")
+    assert inventar_module._estado_antecedentes(result) == "busqueda_incompleta"
+
+
+class _F42LiteralSource(_F41CompleteSource):
+    def search(self, query: str, limit: int = 5) -> SourceQueryResult:
+        result = super().search(query, limit)
+        result.documents[0].abstract = _f41_candidate().mechanism
+        return result
+
+
+def test_f42_inventar_reports_traceable_literal_candidates_without_claiming_prior_art() -> None:
+    """End-to-end production call uses the probe but never promotes a hit."""
+    science = _F42LiteralSource("science", "science")
+    patents = _F41CompleteSource("patents", "patent")
+    result = inventar_module._assess_candidate(_f41_candidate(), [science, patents])
+    assert science.calls == 1
+    assert patents.calls == 1
+    assert result["verdict"] == "UNRESOLVED"
+    assert result["rounds"] == 0
+    assert result["detail"].startswith("prior-art-match-not-executed")
+    literal = result["literal_probe"]
+    assert literal["status"] == "POTENTIAL_LITERAL_OVERLAP"
+    assert literal["materiality_assessed"] is False
+    assert literal["candidates"] == [
+        {"source_id": "science", "doc_id": "record-science",
+         "field": "abstract", "locator": ""},
+    ]
+    assert _f41_candidate().mechanism not in str(literal)
+
+
+def test_f42_inventar_with_no_exact_literal_hit_is_still_unresolved() -> None:
+    science = _F41CompleteSource("science", "science")
+    patents = _F41CompleteSource("patents", "patent")
+    result = inventar_module._assess_candidate(_f41_candidate(), [science, patents])
+    assert result["literal_probe"]["status"] == "NO_LITERAL_OVERLAP_IN_SCANNED_TEXT"
+    assert result["verdict"] == "UNRESOLVED"
+    assert result["literal_probe"]["materiality_assessed"] is False
+    assert inventar_module._estado_antecedentes(result) == "busqueda_incompleta"
+
+
+def test_f42_inventar_partial_source_failure_cannot_conceal_unknown() -> None:
+    class FailedLiteralSource(_F42LiteralSource):
+        def search(self, query: str, limit: int = 5) -> SourceQueryResult:
+            result = super().search(query, limit)
+            result.ok = False
+            return result
+
+    science = _F42LiteralSource("science", "science")
+    patents = FailedLiteralSource("patents", "patent")
+    result = inventar_module._assess_candidate(_f41_candidate(), [science, patents])
+    assert result["verdict"] == "UNRESOLVED"
+    assert result["literal_probe"]["sources_failed"] == 1
+    assert result["literal_probe"]["materiality_assessed"] is False
+    assert result["literal_probe"]["status"] == "POTENTIAL_LITERAL_OVERLAP"
+    # A literal cue in one source never overrides a failure in another.
+    assert inventar_module._estado_antecedentes(result) == "busqueda_incompleta"
+
+
+def test_f42_literal_probe_is_preserved_in_append_only_ledger(tmp_path) -> None:
+    """Producer -> Inventar sheet -> JSONL must retain screening provenance."""
+    sheet = invent(
+        "permisos por operación", seed=42, rounds=1,
+        batch_size=6, top=2, offline=True,
+        methods=_methods(), sources=_sources(),
+    )
+    science = _F42LiteralSource("science", "science")
+    patents = _F41CompleteSource("patents", "patent")
+    prior = inventar_module._assess_candidate(_f41_candidate(), [science, patents])
+    assert prior["literal_probe"]["status"] == "POTENTIAL_LITERAL_OVERLAP"
+    sheet["entries"][0]["prior_art"] = prior
+    sheet["entries"][0]["estado_antecedentes"] = inventar_module._estado_antecedentes(prior)
+
+    path = append_ledger(sheet, ledger_dir=tmp_path)
+    record = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    entry = record["entries"][0]
+    assert entry["verdict"] == "UNRESOLVED"
+    assert entry["literal_probe"] == prior["literal_probe"]
+    assert entry["literal_probe"]["materiality_assessed"] is False
+    assert entry["prior_art_assessments"] == ["SURVIVED_SEARCH"]
+    assert entry["prior_art_rounds"] == 0
+    assert entry["prior_art_mutations"] == 0
+    assert entry["estado_antecedentes"] == "busqueda_incompleta"
+
+
+def test_f42_legacy_ledger_does_not_invent_missing_literal_screening(tmp_path) -> None:
+    sheet = invent(
+        "q", seed=3, rounds=1, batch_size=4, top=2,
+        offline=True, methods=_methods(), sources=_sources(),
+    )
+    assert "literal_probe" not in sheet["entries"][0]["prior_art"]
+    path = append_ledger(sheet, ledger_dir=tmp_path)
+    entry = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["entries"][0]
+    assert entry["literal_probe"] is None
+    assert entry["prior_art_assessments"] is None
