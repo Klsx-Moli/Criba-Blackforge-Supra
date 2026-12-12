@@ -1,0 +1,55 @@
+name: CBS Windows candidate regression
+on:
+  push:
+    branches: [dot/cbs-fable-qt-windows-ab-20261212]
+    paths: [.github/workflows/cbs-windows-consolidated-regression.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, remaining]
+    name: "${{ matrix.suite }} / CBS 71ee144"
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: criba-blackforge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 71ee144f422d552b7d355d8737bcd5afce5b6aee
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11.9'
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: '0.11.28'
+          enable-cache: true
+          cache-dependency-glob: criba-blackforge/uv.lock
+      - name: Install locked dependencies
+        run: |
+          if ((git rev-parse HEAD) -ne '71ee144f422d552b7d355d8737bcd5afce5b6aee') { throw 'Unexpected product SHA' }
+          uv sync --all-extras --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv sync --project ../supra --all-extras --locked
+          exit $LASTEXITCODE
+      - name: Windows regression
+        env:
+          CBS_TEST_SUITE: ${{ matrix.suite }}
+          PYTHONFAULTHANDLER: '1'
+          SUPRA_USE_MODEL: 'false'
+          CRIBA_CATALOG_OFFLINE: '1'
+        run: |
+          switch ($env:CBS_TEST_SUITE) {
+            'unit' { uv run --locked pytest -q -r a tests/unit --randomly-seed=20261212 }
+            'remaining' { uv run --locked pytest -q -r a --ignore=tests/unit --randomly-seed=20261212 }
+            default { throw 'Unexpected test suite' }
+          }
+          $rc = $LASTEXITCODE
+          Write-Host "CBS_PYTEST_EXIT=$rc"
+          exit $rc
