@@ -1312,10 +1312,16 @@ class CandidatesWidget(QWidget):
 
         # Tabla REAL: RankingModel canónico + proxy shadow (cabeceras de la
         # composición) + QTableView. Selección → mapToSource → candidate ID.
-        self.model = RankingModel()
+        # Propiedad Qt: modelo y proxy son hijos de este widget. Un QObject sin
+        # padre es propiedad de Python y PySide ejecuta su destructor C++ en el
+        # hilo donde corra el GC cíclico; con workers en QThreadPool ese hilo
+        # puede no ser el de la GUI (prohibido por Qt: aborto nativo). Como
+        # hijos, mueren con el widget en el hilo GUI y el GC solo libera el
+        # envoltorio Python.
+        self.model = RankingModel(self)
         # §13: la tabla arranca vacía; sólo datos reales tras generar/evaluar.
         self.model.set_rows([])
-        self.proxy = ShadowRankingProxy()
+        self.proxy = ShadowRankingProxy(self)
         self.proxy.setSourceModel(self.model)
         table = QTableView()
         table.setModel(self.proxy)
