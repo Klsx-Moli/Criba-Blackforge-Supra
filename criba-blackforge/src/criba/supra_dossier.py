@@ -495,6 +495,43 @@ def guardar_dossier(dossier: dict[str, Any], directory: Path | None = None) -> P
         return path
 
 
+def guardar_dossier_blackforge_reutilizable(
+    dossier: dict[str, Any], directory: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Persist or recover the exact envelope for one BLACKFORGE case revision.
+
+    Identity lookup and durable append share the journal's cross-process lock.
+    An older, unambiguous record is reusable; conflicting history needs review.
+    """
+    from .blackforge_supra_bridge import canonical_sha256, lineage_from_dossier
+
+    lineage = lineage_from_dossier(dossier)
+    candidate = dossier.get("candidate_id")
+    identity = dossier.get("dossier_id")
+    if (
+        candidate != f"{lineage.case_id}@{lineage.revision}"
+        or not _exact_identity_text(identity)
+        or dossier.get("tipo") == "resultado_observado"
+    ):
+        raise ValueError("Identidad BLACKFORGE no válida")
+    directory = _dossiers_dir(directory)
+    with _historial_exclusive(directory):
+        path = directory / "dossiers.jsonl"
+        records, ambiguous, _ = _leer_historial(path)
+        matches = [record for record in records.values() if record.get("candidate_id") == candidate]
+        if len(matches) > 1 or any(record["dossier_id"] in ambiguous for record in matches):
+            raise ValueError("Hay varios dossiers para este caso y revisión; no se reenviará")
+        if matches:
+            saved = matches[0]
+            if canonical_sha256(_contexto(saved)) != canonical_sha256(_contexto(dossier)):
+                raise ValueError("El contenido de este caso y revisión cambió; no se reenviará")
+            return path, saved
+        if identity in records or identity in ambiguous:
+            raise ValueError("dossier_id ambiguo: no se reenviará")
+        _append_historial(path, dossier)
+        return path, dossier
+
+
 def cargar_dossier(
     dossier_id: str,
     directory: Path | None = None,

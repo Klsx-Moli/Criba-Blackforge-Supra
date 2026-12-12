@@ -1362,7 +1362,9 @@ class BlackforgeWindow(QMainWindow):
             declared.get("alternativa_explicativa")
             or (supuestos[0] if supuestos else "")
         )
-        run_id = str(entry.get("run_id") or sheet.get("run_id") or "sin-ejecucion")
+        run_id = entry.get("run_id") or sheet.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("No se puede identificar la ejecución de esta propuesta.")
         lineage = build_lineage(
             case_id=f"blackforge-{run_id}"[:64],
             revision=1,
@@ -1421,9 +1423,9 @@ class BlackforgeWindow(QMainWindow):
             return
         try:
             lineage, dossier = self._case_dossier_for_supra()
-            from ..supra_dossier import guardar_dossier
+            from ..supra_dossier import guardar_dossier_blackforge_reutilizable
 
-            saved = guardar_dossier(dossier)
+            saved, dossier = guardar_dossier_blackforge_reutilizable(dossier)
         except (ValueError, OSError) as exc:
             self.supra_result.setText(f"SUPRA · no enviado: {exc}")
             return

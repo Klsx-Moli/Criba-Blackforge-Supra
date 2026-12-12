@@ -165,3 +165,116 @@ def test_bridge_refuses_a_service_that_is_not_supra(monkeypatch):
             dossier, lineage, objective="objetivo de prueba",
             transport=httpx.MockTransport(handler),
         )
+
+def test_case_retry_after_lost_reply_and_client_restart(real_supra, tmp_path):
+    """The first POST commits remotely, but a fresh client must recover its identity."""
+    from criba.blackforge_supra_bridge import send_case_dossier
+    from criba.supra_dossier import guardar_dossier_blackforge_reutilizable
+
+    class LosePostReply(httpx.HTTPTransport):
+        def handle_request(self, request):
+            response = super().handle_request(request)
+            if request.method == "POST":
+                assert response.status_code == 201
+                response.close()
+                raise httpx.ReadTimeout("first reply lost after commit", request=request)
+            return response
+
+    lineage, draft = _case_and_dossier()
+    _, persisted = guardar_dossier_blackforge_reutilizable(draft, tmp_path)
+    objective = "Synthetic BLACKFORGE retry with one stable dossier"
+    with pytest.raises(httpx.ReadTimeout, match="first reply lost"):
+        send_case_dossier(persisted, lineage, objective=objective, transport=LosePostReply())
+
+    script = """
+import json, runpy, sys
+from pathlib import Path
+from criba.blackforge_supra_bridge import send_case_dossier
+from criba.supra_dossier import guardar_dossier_blackforge_reutilizable
+fixture = runpy.run_path(sys.argv[1])
+lineage, draft = fixture["_case_and_dossier"]()
+_, restored = guardar_dossier_blackforge_reutilizable(draft, Path(sys.argv[2]))
+report = send_case_dossier(restored, lineage, objective=sys.argv[3])
+print(json.dumps({
+    "new_draft": draft["dossier_id"],
+    "saved_dossier": restored["dossier_id"],
+    "created_at": restored["creado_at"],
+    "replayed": report["idempotent_replay"],
+    "project": report["project_id"],
+    "promotion": report["promotion"]["status"],
+    "receipt": report["read"]["posture"]["criba_dossier_receipt"]["criba_dossier_id"],
+}))
+"""
+    output = subprocess.run(
+        [sys.executable, "-c", script, str(Path(__file__).resolve()), str(tmp_path), objective],
+        cwd=REPO, check=True, capture_output=True, text=True, timeout=40,
+    )
+    import json
+
+    restored = json.loads(output.stdout)
+    assert restored["new_draft"] != persisted["dossier_id"]
+    assert restored["saved_dossier"] == restored["receipt"] == persisted["dossier_id"]
+    assert restored["created_at"] == persisted["creado_at"]
+    assert restored["replayed"] is True
+    assert restored["project"] == "bf-blackforge-real-slice"
+    assert restored["promotion"] == "MECHANISM_PROPOSED_UNVALIDATED"
+    assert len((tmp_path / "dossiers.jsonl").read_bytes().splitlines()) == 1
+
+
+def test_restart_reuses_exact_legacy_blackforge_intent(tmp_path):
+    from criba.supra_dossier import guardar_dossier, guardar_dossier_blackforge_reutilizable
+
+    _, first = _case_and_dossier()
+    path = guardar_dossier(first, tmp_path)
+    before = path.read_bytes()
+    _, retry = _case_and_dossier()
+    assert first["dossier_id"] != retry["dossier_id"]
+    assert guardar_dossier_blackforge_reutilizable(retry, tmp_path) == (path, first)
+    assert path.read_bytes() == before
+
+
+def test_changed_blackforge_case_revision_is_not_sent_as_retry(tmp_path):
+    from criba.supra_dossier import guardar_dossier_blackforge_reutilizable
+
+    _, first = _case_and_dossier()
+    path, _ = guardar_dossier_blackforge_reutilizable(first, tmp_path)
+    before = path.read_bytes()
+    _, retry = _case_and_dossier()
+    retry["problema"] = "Una intención diferente no es un reintento"
+    with pytest.raises(ValueError, match="contenido.*cambió"):
+        guardar_dossier_blackforge_reutilizable(retry, tmp_path)
+    assert path.read_bytes() == before
+
+
+def test_two_legacy_blackforge_intents_are_not_guessed(tmp_path):
+    from criba.supra_dossier import guardar_dossier, guardar_dossier_blackforge_reutilizable
+
+    _, first = _case_and_dossier()
+    _, second = _case_and_dossier()
+    path = guardar_dossier(first, tmp_path)
+    guardar_dossier(second, tmp_path)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="varios dossiers"):
+        guardar_dossier_blackforge_reutilizable(second, tmp_path)
+    assert path.read_bytes() == before
+
+
+def test_bridge_does_not_confirm_a_mismatched_readback(real_supra):
+    from criba.blackforge_supra_bridge import send_case_dossier
+    from criba.integrations.supra_client import SupraClientError
+
+    class StaleReadReceipt(httpx.HTTPTransport):
+        def handle_request(self, request):
+            response = super().handle_request(request)
+            if request.method != "GET" or not request.url.path.startswith("/api/v1/projects/"):
+                return response
+            assert response.status_code == 200
+            response.read()
+            payload = response.json()
+            payload["posture"]["criba_dossier_receipt"]["criba_dossier_id"] = "dossier-old"
+            response.close()
+            return httpx.Response(200, json=payload, request=request)
+
+    lineage, dossier = _case_and_dossier()
+    with pytest.raises(SupraClientError, match="no coincide"):
+        send_case_dossier(dossier, lineage, objective="Synthetic readback", transport=StaleReadReceipt())

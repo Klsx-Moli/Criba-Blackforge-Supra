@@ -247,17 +247,18 @@ def lineage_from_dossier(dossier: Mapping[str, Any]) -> CaseLineage:
         raise ValueError("case lineage must be an object")
     clean_scope = tuple(_exact(item, "scope item") for item in raw.get("scope") or ())
     clean_origins = _origins(origins)
+    revision = raw.get("revision")
+    if type(revision) is not int or revision < 1:
+        raise ValueError("revision must be an integer >= 1")
     payload = _lineage_payload(
         case_id=_exact(raw.get("case_id"), "case_id"),
-        revision=raw.get("revision"),
+        revision=revision,
         scope=clean_scope,
         authorization=_exact(raw.get("authorization"), "authorization"),
         origins=clean_origins,
         mechanism_version=_exact(raw.get("mechanism_version"), "mechanism_version"),
         protocol_version=_exact(raw.get("protocol_version"), "protocol_version"),
     )
-    if type(payload["revision"]) is not int or payload["revision"] < 1:
-        raise ValueError("revision must be an integer >= 1")
     canonical = re.compile(r"^sha256:[0-9a-f]{64}$")
     for field in ("mechanism_version", "protocol_version"):
         if not canonical.fullmatch(payload[field]):
@@ -343,8 +344,10 @@ def send_case_dossier(
     and scientific channels separate and the promotion verdict is computed
     from the declared lineage, never from the workflow result alone.
     """
-    from .integrations.supra_client import SupraClient
+    from .integrations.supra_client import SupraClient, SupraClientError
 
+    if lineage_from_dossier(dossier) != lineage:
+        raise ValueError("El dossier no corresponde al caso y revisión seleccionados")
     project_id = project_id_for_case(lineage.case_id)
     with SupraClient(transport=transport) as supra:
         health = supra.health()
@@ -352,7 +355,7 @@ def send_case_dossier(
             raise ValueError(
                 f"El servicio SUPRA no se identifica: {health.service!r}"
             )
-        supra.run_project(
+        sent = supra.run_project(
             objective=objective,
             project_id=project_id,
             criba_dossier=dict(dossier),
@@ -360,9 +363,21 @@ def send_case_dossier(
             allow_disruptive=False,
         )
         read = supra.get_project(project_id)
+    read_receipt = read.posture.criba_dossier_receipt
+    sent_receipt = sent.posture.get("criba_dossier_receipt")
+    fields = (
+        "criba_dossier_id", "criba_candidate_id", "claim_id",
+        "mechanism_version", "protocol_version", "integration_version",
+        "payload_fingerprint", "request_fingerprint",
+    )
+    if read_receipt is None or not isinstance(sent_receipt, dict) or any(
+        getattr(read_receipt, key) != sent_receipt.get(key) for key in fields
+    ):
+        raise SupraClientError("La lectura de SUPRA no coincide con el dossier enviado")
     payload = read.model_dump()
     return {
         "project_id": project_id,
+        "idempotent_replay": sent.idempotent_replay,
         "health": health.model_dump(),
         "read": payload,
         "promotion": promotion_verdict(lineage, payload).to_dict(),

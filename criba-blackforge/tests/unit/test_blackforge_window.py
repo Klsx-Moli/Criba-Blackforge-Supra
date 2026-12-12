@@ -137,7 +137,17 @@ def test_send_to_supra_carries_case_lineage_and_keeps_channels_apart(
     for channel in ("workflow", "verificación", "ejecución", "científico"):
         assert channel in text
     assert "MECHANISM_PROPOSED_UNVALIDATED" in text
+    sheet = window.invent_sheet
     window.close()
+
+    reopened = BlackforgeWindow(database=str(tmp_path / "bf.sqlite3"))
+    reopened.invent_sheet = sheet
+    reopened._send_case_to_supra()
+    assert len(held) == 2
+    held[1].fn()
+    assert sent[1][0] == sent[0][0]
+    assert sent[1][1] == sent[0][1]
+    reopened.close()
 
 
 def test_standalone_blackforge_reuses_engine_and_dispatches_all_modes(qt_app) -> None:
